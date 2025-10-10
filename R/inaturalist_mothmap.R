@@ -2,8 +2,12 @@ install.packages("rinat")
 library(rinat)
 library(tidyverse)
 library(gganimate)
+library(data.table)
 
 # Get data
+inat <- fread("C:/Users/Edward/Dropbox/MPI/Moths/Data/GBIF/inat_20250729/observations-600248.csv")
+
+
 moths <- get_inat_obs(taxon_name = "Acherontia atropos", quality = "research", maxresults = 1000)
 moths
 
@@ -77,9 +81,28 @@ moths_europe %>%
               ylim = range(moths_europe$latitude, na.rm = TRUE)) +
   theme_bw() +
   theme(legend.position = "none")+
-  labs(title = "Acherontia atropos in Europe: {frame_time}") +
+  labs(title = "Acherontia atropos in Europe: {frame}") +
   transition_states(yday(time), transition_length = 3, state_length = 10)
 
+# plot moth data as a heat map faceted by moth
+# rasterize moth data by month
+
+
+
+moths_europe %>%
+  ggplot(aes(x = longitude,
+             y = latitude)) +
+  geom_polygon(data = map_data("world"),
+               aes(x = long, y = lat, group = group),
+               fill = "grey95",
+               color = "gray40",
+               size = 0.1) +
+  geom_tile() +
+  coord_fixed(xlim = range(moths_europe$longitude, na.rm = TRUE),
+              ylim = range(moths_europe$latitude, na.rm = TRUE)) +
+  facet_wrap(~month(time)) +
+  theme_bw() +
+  labs(title = "Acherontia atropos in Europe by month")
 
 
 
