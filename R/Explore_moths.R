@@ -53,8 +53,8 @@ mm$latitude <- coords[,2]
 
 ## 2025
 # df <- read.csv("../../../Downloads/09_09_2025_records.csv", sep = ";") %>% clean_names()
-df_jaman <- read.csv("../../../Downloads/jaman_09_09_2025_records.csv", sep = ";") %>% clean_names()
-df_mog <- read.csv("../../../Downloads/Moeggingen_09_09_2025_records.csv", sep = ";") %>% clean_names()
+df_jaman <- read.csv("../../../Dropbox/MPI/Moths/Data/wildcloud/jaman_09_09_2025_records.csv", sep = ";") %>% clean_names()
+df_mog <- read.csv("../../../Dropbox/MPI/Moths/Data/wildcloud/Moeggingen_09_09_2025_records.csv", sep = ";") %>% clean_names()
 df <- rbind(df_jaman, df_mog)
 
 df$timestamp <- dmy_hms(df$time_utc)
