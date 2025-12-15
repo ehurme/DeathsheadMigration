@@ -39,12 +39,12 @@ frames <- frames_spatial(m, path_legend = FALSE,
   add_timestamps(type = "label") %>%
   add_progress()
 
-frames[[200]] # preview one of the frames, e.g. the 100th frame
+frames[[20]] # preview one of the frames, e.g. the 100th frame
 
 # animate frame
 ?animate_frames
 animate_frames(frames, fps = 5, end_pause = 0, res = 500,
-               overwrite = TRUE, width = 1000, height = 1000,
+               overwrite = TRUE, width = 2000, height = 2000,
                out_file = #"../../../Dropbox/MPI/Noctule/Plots/animations/20250528_moveVis_fps5_satellite.gif")
-                 "../../../Dropbox/MPI/Moths/Plots/animations/20251219_moveVismoths_hires_fps5_satellite.mp4")
+                 "../../../Dropbox/MPI/Moths/Plots/animations/test_width2000_20251219_moveVismoths_hires_fps5_satellite.mp4")
 
