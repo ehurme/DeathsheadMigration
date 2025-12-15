@@ -1,3 +1,133 @@
+library(tidyverse)
+library(move2)
+source("../SigfoxTagPrep/R/mt_add_start.R")
+
+countries10 <- rnaturalearth::ne_countries(scale = 10)
+
+move2::movebank_download_study_info(study_id = 4588350807)$sensor_type_ids
+sensors <- movebank_retrieve(entity_type = "tag_type")
+print(sensors, n = 30)
+sensor_types <- c("acceleration", "accessory-measurements", "barometer", "sigfox-geolocation", "derived")
+sensor_selected <- sensors %>% filter(external_id %in% sensor_types)
+sensor_selected$sensor_type <- c("VeDBA", "min.temp", "min.baro.pressure", "location", "avg.temp")
+
+# df <- move2::movebank_download_study(study_id = 4588350807)
+df_full <- move2::movebank_download_study(study_id = 4588350807, sensor_type_id = sensor_types)
+save(df_full, sensors, sensor_types, sensor_selected,
+     file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2.robj")
+load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2.robj")
+
+
+df24 <-  df_full %>% filter(timestamp < ymd("2025-01-01"))
+plot(df24$geometry)
+
+# add sensor_type to data
+df_full <- df_full %>%
+  left_join(sensor_selected %>%
+              select(id, sensor_type, is_location_sensor),
+            by = c("sensor_type_id" = "id"))
+df_full$sensor_type %>% table()
+df_full$comments %>% table()
+
+df <- df_full %>% filter(sensor_type == "location")
+
+temp <- df_full %>% filter(sensor_type == "min.temp")
+temp %>% summary()
+temp$format_type %>% unique
+temp$comments %>% table()
+# derived = avg_temp# external temperature
+
+t <- df_full %>% filter(sensor_type == "VeDBA") %>% select(individual_local_identifier,
+                                                              timestamp,
+                                                              start_timestamp)
+table(paste(t$individual_local_identifier, t$timestamp)) %>% hist()
+# 5 vedba per timestamp
+# but only 1 avg temp per timestamp.... why???
+
+t <- table(paste(df_full$individual_local_identifier, df_full$timestamp))
+t %>% hist()
+
+df24 <- df %>% filter(timestamp < ymd("2025-01-01"))
+df24$tinyfox_pressure_min_last_24h
+df24$tinyfox_total_vedba
+df24$barometric_pressure
+
+df_full25 <- df_full %>% filter(timestamp > ymd("2025-01-01"))
+df_full25$barometric_pressure %>% summary()
+df_full25$vedba %>% summary()
+
+df_full25$sensor_type_id %>% table()
+
+summary(df_full)
+
+
+
+# barometric pressure
+# - original data: 3367
+# - df_full: # 2198
+length(which(!is.na(df_full$barometric_pressure)))
+# - baro: # 2198
+
+
+plot(df$geometry, col = factor(df$individual_local_identifier))
+
+data <- mt_track_data(df)
+
+mt_track_id(df) <- "individual_local_identifier"
+
+
+# add first location to each track
+df_full <- mt_add_start(df_full)
+
+# add speed and distance
+df_loc <- df_full %>% filter(sensor_type == "location")
+df_loc$comments %>% table()
+
+df_loc <- df_loc %>% mutate(azimuth.wrong = mt_azimuth(.),
+                            speed.wrong = mt_speed(., units = "km/hr"),
+                            distance.wrong = mt_distance(., units = "km"))
+
+df_loc$individual_local_identifier %>% table()
+df_loc$speed[1:152]
+
+## Calculate speed
+swift <- swift %>% mutate(speed.wrong = mt_speed(.)) #speed in m/h; puts speed to the first event of the segment, but we want it placed to the second
+swift$speed<- NA #creates a new empty column
+swift <- swift %>% group_by()
+swift$speed[2:nrow(swift)] <- swift$speed.wrong[1:(nrow(swift)-1)] #puts speed.wrong values one column down, so to the second event of the segment
+swift$speed.wrong <- NULL #deletes speed.wrong column
+
+## Claculate distance
+swift <- swift  %>% mutate(distance.wrong = mt_distance(.)) #Distance in m;Distance and speed are a perfect correlation
+swift$distance.s <- NA
+swift <- swift %>% group_by()
+swift$distance.s[2:nrow(swift)] <- swift$distance.wrong[1:(nrow(swift)-1)] #puts distance to the second event of the segment, but takes out unit at the same time
+swift$distance.wrong <- NULL #remove column
+
+## Calculate Azimuth
+swift <- swift %>% mutate(azimuth.wrong = mt_azimuth(., as_units("degree"))) #first event
+swift$azimuth.s <- NA
+swift <- swift %>% group_by()
+swift$azimuth.s[2:nrow(swift)] <- swift$azimuth.wrong[1:(nrow(swift)-1)]
+swift$azimuth.wrong <- NULL
+
+
+df_loc$distance[which(df_loc$comments == "start")]
+hist(df_loc$speed, breaks = 500, xlim = c(0,30))
+plot(df_loc$distance)
+
+df_loc <- df_loc %>% group_by(individual_local_identifier) %>% mutate(displacement = cumsum(distance))
+df_loc$displacement %>% plot()
+
+ggplot()+
+  geom_sf(data = rnaturalearth::ne_countries(scale = 10))+
+  geom_path(data = df, aes(col = factor(individual_local_identifier)))+
+  geom_sf(data = df, aes(col = factor(individual_local_identifier)))+
+  xlim(c(0,20))+
+  ylim(c(40,50))+
+  theme(legend.position = "none")
+
+
 library(move2)
 source("../SigfoxTagPrep/R/mt_add_start.R")
 
