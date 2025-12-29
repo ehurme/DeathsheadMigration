@@ -1,12 +1,13 @@
 library(tidyverse)
 library(move2)
+library(units)
 source("../SigfoxTagPrep/R/mt_add_start.R")
 
 countries10 <- rnaturalearth::ne_countries(scale = 10)
 
 move2::movebank_download_study_info(study_id = 4588350807)$sensor_type_ids
 sensors <- movebank_retrieve(entity_type = "tag_type")
-print(sensors, n = 30)
+# print(sensors, n = 30)
 sensor_types <- c("acceleration", "accessory-measurements", "barometer", "sigfox-geolocation", "derived")
 sensor_selected <- sensors %>% filter(external_id %in% sensor_types)
 sensor_selected$sensor_type <- c("VeDBA", "min.temp", "min.baro.pressure", "location", "avg.temp")
@@ -24,12 +25,31 @@ plot(df24$geometry)
 # add sensor_type to data
 df_full <- df_full %>%
   left_join(sensor_selected %>%
-              select(id, sensor_type, is_location_sensor),
+              dplyr::select(id, sensor_type, is_location_sensor),
             by = c("sensor_type_id" = "id"))
 df_full$sensor_type %>% table()
 df_full$comments %>% table()
 
+# add vedba and temp sums to locations
+source("../SigfoxTagPrep/R/add_vedba_temp_to_locations.R")
+df_full <- add_vedba_temp_to_locations(
+  df_full,
+  track_col = individual_local_identifier,
+  time_col  = timestamp
+)
+
+# add lat lon
+coords <- st_coordinates(df_full)
+df_full$longitude <- coords[,1]
+df_full$latitude <- coords[,2]
+
+
 df <- df_full %>% filter(sensor_type == "location")
+ggplot()+
+  geom_point(data = df, aes(avg_temp, vedba_sum,
+                            col = individual_local_identifier))+
+  theme_bw()+
+  theme(legend.position = "none")
 
 temp <- df_full %>% filter(sensor_type == "min.temp")
 temp %>% summary()
@@ -37,12 +57,10 @@ temp$format_type %>% unique
 temp$comments %>% table()
 # derived = avg_temp# external temperature
 
-t <- df_full %>% filter(sensor_type == "VeDBA") %>% select(individual_local_identifier,
-                                                              timestamp,
-                                                              start_timestamp)
-table(paste(t$individual_local_identifier, t$timestamp)) %>% hist()
-# 5 vedba per timestamp
-# but only 1 avg temp per timestamp.... why???
+t <- df_full %>% filter(sensor_type == "VeDBA") %>%
+  dplyr::select(individual_local_identifier,
+         timestamp,
+         start_timestamp)
 
 t <- table(paste(df_full$individual_local_identifier, df_full$timestamp))
 t %>% hist()
@@ -51,6 +69,9 @@ df24 <- df %>% filter(timestamp < ymd("2025-01-01"))
 df24$tinyfox_pressure_min_last_24h
 df24$tinyfox_total_vedba
 df24$barometric_pressure
+
+# TODO calculate metrics
+
 
 df_full25 <- df_full %>% filter(timestamp > ymd("2025-01-01"))
 df_full25$barometric_pressure %>% summary()
@@ -83,9 +104,78 @@ df_full <- mt_add_start(df_full)
 df_loc <- df_full %>% filter(sensor_type == "location")
 df_loc$comments %>% table()
 
-df_loc <- df_loc %>% mutate(azimuth.wrong = mt_azimuth(.),
-                            speed.wrong = mt_speed(., units = "km/hr"),
-                            distance.wrong = mt_distance(., units = "km"))
+df_loc <- df_loc %>% mutate(azimuth = mt_azimuth(.),
+                            speed = mt_speed(., units = "km/hr"),
+                            distance = mt_distance(., units = "km"),
+                            dt = mt_time_lags(., "secs"))
+
+# add previous metrics
+source("../SigfoxTagPrep/R/mt_previous.R")
+df_loc <- df_loc %>%
+  mt_add_prev_metrics(dist_units = "km", speed_units = "km/hr", time_units = "secs")
+df_loc$distance
+df_loc$dist_prev
+
+# calculate displacement
+source("../SigfoxTagPrep/R/calc_displacement.R")
+df_loc <- calc_displacement(df_loc)
+
+df_loc$nsd
+df_loc$dnsd %>% abs %>%  hist(breaks = 10000, xlim = c(0, 1e9))
+
+# define migration?
+ggplot(df_loc, aes(longitude, latitude, col = abs(dnsd) > 2e8))+
+  geom_point()
+
+(df_loc$dt_prev/3600) %>% hist(breaks = 3000, xlim = c(0, 6))
+
+ggplot(df_loc, aes(abs(dnsd), vedba_sum))+geom_point()
+ggplot(df_loc %>% filter(dt_prev > 2.9*3600, dt_prev < 3.1*3600),
+       aes(dist_prev, vedba_sum))+
+  geom_point(aes(col = displacement))+
+  geom_smooth()+
+  scale_color_viridis_c()+
+  xlab("Distance (km)")+
+  ylab("VeDBA (m/s2)")+
+  theme_bw()
+
+df_loc$tinyfox_total_vedba
+
+track_summary <- df_loc %>%
+  mt_track_lines(
+    #region = unique(region),
+    n = dplyr::n(), start = min(timestamp),
+    end = max(timestamp),
+    across(
+      all_of(c("speed_prev", "vedba_sum")),
+      list(
+        mean = function(x) mean(x, na.rm = TRUE),
+        sd = function(x) sd(x, na.rm = TRUE)
+      )
+    )
+  ) %>%
+  mutate(duration = as_units(end - start))
+
+
+
+
+ggplot(df_loc)+
+  geom_path(aes(timestamp, nsd))+
+  geom_point(aes(timestamp, nsd, size = vedba_sum))+
+  facet_wrap(~individual_local_identifier, scales = "free_x")
+
+ggplot(df_loc[1:10,])+
+  geom_point(aes(timestamp, vedba_sum))+
+  geom_point(aes(timestamp, latitude))
+
+
+# convert to daily summaries
+
+
+
+
+
+
 
 df_loc$individual_local_identifier %>% table()
 df_loc$speed[1:152]
