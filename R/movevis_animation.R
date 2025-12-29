@@ -15,7 +15,7 @@ df <- move::getMovebankData(study = 4588350807, login = mb, animalName = keep)
 m <- align_move(df, res = 3, unit = "hours")
 plot(m)
 
-get_maptypes()
+
 # create spatial frames with a OpenStreetMap watercolour map
 frames <- {}
 frames <- frames_spatial(m,
@@ -25,11 +25,11 @@ frames <- frames_spatial(m,
                          tail_length = 20,
                          tail_colour = "deeppink",
                          path_colours = rep("white", move::n.indiv(m)),
-                         map_token = movevis_esri_token,
-                         map_service = "esri", # mapbox", #"carto",
-                         map_type = "world_imagery", # "dark",
+                         map_token = movevis_maptiler_token,
+                         map_service = "maptiler", # "esri,  # mapbox", #"carto",
+                         map_type = "satellite", # "dark",
                          alpha = 1,
-                         margin_factor = 2,
+                         margin_factor = 1.5, # zoom level - multiples of extent?
                          res = 1,
                          maxpixels = 2e6) %>%
   add_labels(x = "Longitude", y = "Latitude") %>% # add some customizations, such as axis labels
@@ -38,7 +38,12 @@ frames <- frames_spatial(m,
   # add_timestamps(type = "label") %>%
   add_progress()
 
+
 frames[[110]]
+# carto dark = country borders, ocean too white
+# mapbox dark - too much text - can't expand extent
+# esri world_dark_gray_base
+get_maptypes()
 
 library(stringr)
 for(i in 1:length(frames)){
@@ -52,7 +57,7 @@ for(i in 1:length(frames)){
 animate_frames(frames, fps = 5, end_pause = 0, res = 300,
                overwrite = TRUE, width = 3000, height = 3000,
                out_file = #"../../../Dropbox/MPI/Noctule/Plots/animations/20250528_moveVis_fps5_satellite.gif")
-                 "../../../Dropbox/MPI/Moths/Plots/animations/Full_res300_width3000_maxpix10000000_20251210_moveVismoths_hires_fps5_satellite.mp4")
+                 "../../../Dropbox/MPI/Moths/Plots/animations/Full_res300_width3000_maxpix10000000_20251215_moveVismoths_hires_fps5_maptiler_satellite.mp4")
 
 
 

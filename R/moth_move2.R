@@ -1,5 +1,6 @@
 library(tidyverse)
 library(move2)
+library(units)
 source("../SigfoxTagPrep/R/mt_add_start.R")
 
 countries10 <- rnaturalearth::ne_countries(scale = 10)
@@ -118,7 +119,9 @@ df_loc$dist_prev
 # calculate displacement
 source("../SigfoxTagPrep/R/calc_displacement.R")
 df_loc <- calc_displacement(df_loc)
-df_loc$dnsd %>% abs %>%  hist(breaks = 1000, xlim = c(0, 1e9))
+
+df_loc$nsd
+df_loc$dnsd %>% abs %>%  hist(breaks = 10000, xlim = c(0, 1e9))
 
 # define migration?
 ggplot(df_loc, aes(longitude, latitude, col = abs(dnsd) > 2e8))+
@@ -128,18 +131,48 @@ ggplot(df_loc, aes(longitude, latitude, col = abs(dnsd) > 2e8))+
 
 ggplot(df_loc, aes(abs(dnsd), vedba_sum))+geom_point()
 ggplot(df_loc %>% filter(dt_prev > 2.9*3600, dt_prev < 3.1*3600),
-       aes(dist_prev, vedba_sum))+geom_point()+geom_smooth()
+       aes(dist_prev, vedba_sum))+
+  geom_point(aes(col = displacement))+
+  geom_smooth()+
+  scale_color_viridis_c()+
+  xlab("Distance (km)")+
+  ylab("VeDBA (m/s2)")+
+  theme_bw()
 
 df_loc$tinyfox_total_vedba
+
+track_summary <- df_loc %>%
+  mt_track_lines(
+    #region = unique(region),
+    n = dplyr::n(), start = min(timestamp),
+    end = max(timestamp),
+    across(
+      all_of(c("speed_prev", "vedba_sum")),
+      list(
+        mean = function(x) mean(x, na.rm = TRUE),
+        sd = function(x) sd(x, na.rm = TRUE)
+      )
+    )
+  ) %>%
+  mutate(duration = as_units(end - start))
+
+
 
 
 ggplot(df_loc)+
   geom_path(aes(timestamp, nsd))+
+  geom_point(aes(timestamp, nsd, size = vedba_sum))+
   facet_wrap(~individual_local_identifier, scales = "free_x")
 
 ggplot(df_loc[1:10,])+
   geom_point(aes(timestamp, vedba_sum))+
   geom_point(aes(timestamp, latitude))
+
+
+# convert to daily summaries
+
+
+
 
 
 

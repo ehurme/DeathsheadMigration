@@ -381,7 +381,7 @@ res <- prep_sigfox_movebank(
   movebank_csv_path = NULL,
   animals_path      = "../../../Dropbox/MPI/Moths/Data/CaptureSheets/Deathshead2025.csv",
   output_dir        = "../../../Dropbox/MPI/Moths/Data/movebank",
-  movebank_project_name = "ICARUS Insects. Death's-head hawkmoth. Germany and Switzerland.",
+  movebank_project_name = "ICARUS Bats. Death's-head hawkmoth. Germany and Switzerland.",
   clean_lat_range   = c(30, 60),
   clean_lon_range   = c(0, 30)
 )
