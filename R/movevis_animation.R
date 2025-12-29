@@ -25,11 +25,11 @@ frames <- frames_spatial(m,
                          tail_length = 20,
                          tail_colour = "deeppink",
                          path_colours = rep("white", move::n.indiv(m)),
-                         map_token = movevis_esri_token,
-                         map_service = "esri", # mapbox", #"carto",
-                         map_type = "world_imagery", # "dark",
+                         map_token = movevis_maptiler_token,
+                         map_service = "maptiler", # mapbox", #"carto",
+                         map_type = "satellite", # "dark",
                          alpha = 1,
-                         margin_factor = 2,
+                         margin_factor = 1.5,
                          res = 1,
                          maxpixels = 2e6) %>%
   add_labels(x = "Longitude", y = "Latitude") %>% # add some customizations, such as axis labels
@@ -38,7 +38,11 @@ frames <- frames_spatial(m,
   # add_timestamps(type = "label") %>%
   add_progress()
 
+
 frames[[110]]
+
+get_maptypes()
+# maptiler - backdrop - not bad
 
 library(stringr)
 for(i in 1:length(frames)){
@@ -52,7 +56,7 @@ for(i in 1:length(frames)){
 animate_frames(frames, fps = 5, end_pause = 0, res = 300,
                overwrite = TRUE, width = 3000, height = 3000,
                out_file = #"../../../Dropbox/MPI/Noctule/Plots/animations/20250528_moveVis_fps5_satellite.gif")
-                 "../../../Dropbox/MPI/Moths/Plots/animations/Full_res300_width3000_maxpix10000000_20251210_moveVismoths_hires_fps5_satellite.mp4")
+                 "../../../Dropbox/MPI/Moths/Plots/animations/Full_res300_width3000_maxpix10000000_20251210_moveVismoths_hires_fps5_maptiler_satellite.mp4")
 
 
 
