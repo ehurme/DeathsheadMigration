@@ -7,6 +7,8 @@ moths <- import_nanofox_movebank(study_id = 4588350807)
 m <- moths$full
 ml <- moths$location
 md <- moths$daily
+data <- mt_track_data(m)
+data$deploy_on_location
 
 save(moths, m, ml, md,
      file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2.robj")
@@ -33,7 +35,7 @@ ggplot()+
   geom_sf(data = world, col = "black", fill = "darkgrey")+
   geom_path(data = ml, aes(lon, lat, group = individual_local_identifier),
             col = "black", linewidth = .3)+
-  geom_sf(data = ml, aes(col = factor(year)), size = 0.5)+
+  geom_sf(data = ml, aes(col = factor(year)), size = 1)+
   xlab("Longitude")+ylab("Latitude") +
   scale_color_viridis_d(name = "Year")+
   guides(
