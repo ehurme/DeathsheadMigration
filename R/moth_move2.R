@@ -35,9 +35,9 @@ ggplot()+
   geom_sf(data = world, col = "black", fill = "darkgrey")+
   geom_path(data = ml, aes(lon, lat, group = individual_local_identifier),
             col = "black", linewidth = .3)+
-  geom_sf(data = ml, aes(col = factor(year)), size = 1)+
+  geom_sf(data = ml, aes(col = factor(year)), size = 2)+
   xlab("Longitude")+ylab("Latitude") +
-  scale_color_viridis_d(name = "Year")+
+  scale_color_viridis_d(name = "Year", begin = 0.1, end = 1)+
   guides(
     color = guide_legend(override.aes = list(size = 3))
   )+
@@ -52,3 +52,5 @@ ggplot()+
     legend.title= element_text(size = 10, colour = 1),
     legend.position = "bottom"
   )
+
+

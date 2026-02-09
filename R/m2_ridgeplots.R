@@ -25,10 +25,14 @@ r_tp <- plot_variable_env_ridges(
   transform = "precip_log1p",
   p_adjust = "holm",
   show_ns = FALSE,
-  verbose = TRUE
+  verbose = TRUE,
+  main_color = "cyan"
 )
+r_tp
 
 # Total Cloud Cover ----
+# to do, fix ridge plot to have limits
+
 r_tcc <- plot_variable_env_ridges(
   data = mig,
   hours = c("-48h","-24h","0h","24h","48h"),
@@ -37,7 +41,8 @@ r_tcc <- plot_variable_env_ridges(
   transform = "none",
   p_adjust = "holm",
   show_ns = FALSE,
-  verbose = TRUE
+  verbose = TRUE,
+  main_color = "darkgrey"
 )
 r_tcc
 
@@ -50,9 +55,10 @@ r_t2m <- plot_variable_env_ridges(
   transform = "temp_C",
   p_adjust = "holm",
   show_ns = FALSE,
-  verbose = TRUE
+  verbose = TRUE,
+  main_color = "darkred"
 )
-
+r_t2m
 
 # Pressure ----
 r_msl <- plot_variable_env_ridges(
@@ -63,15 +69,16 @@ r_msl <- plot_variable_env_ridges(
   transform = "pressure_hPa",
   p_adjust = "holm",
   show_ns = FALSE,
-  verbose = TRUE
+  verbose = TRUE,
+  main_color = "purple"
 )
-
+r_msl
 
 # Wind speed ----
 r_windsp <- plot_variable_env_ridges(
   data = mig,
   hours = c("-48h","-24h","0h","24h","48h"),
-  env_name = "windsp100",
+  env_name = "windsp10",
   env_component = "Wind speed (m/s)",
   transform = "none",
   p_adjust = "holm",
@@ -79,6 +86,7 @@ r_windsp <- plot_variable_env_ridges(
   verbose = TRUE
 )
 
+r_windsp
 
 # Wind support ----
 r_ws <- plot_variable_env_ridges(
@@ -89,9 +97,26 @@ r_ws <- plot_variable_env_ridges(
   transform = "none",
   p_adjust = "holm",
   show_ns = FALSE,
-  verbose = TRUE
+  verbose = TRUE,
+  main_color = "gold"
 )
 
+r_ws
+
+# cross wind ----
+r_cw <- plot_variable_env_ridges(
+  data = mig,
+  hours = c("-48h","-24h","0h","24h","48h"),
+  env_name = "cw100",
+  env_component = "Cross wind (m/s)",
+  transform = "none",
+  p_adjust = "holm",
+  show_ns = FALSE,
+  verbose = TRUE,
+  main_color = "darkorange"
+)
+
+r_cw
 
 # Air speed ----
 r_airspeed <- plot_variable_env_ridges(
@@ -102,6 +127,18 @@ r_airspeed <- plot_variable_env_ridges(
   transform = "none",
   p_adjust = "holm",
   show_ns = FALSE,
-  verbose = TRUE
+  verbose = TRUE,
+  main_color = "darkgreen"
 )
+
+r_airspeed
+
+# no obvious selection for migration night
+ggarrange(r_msl$plot, r_t2m$plot,
+          r_tcc$plot, r_tp$plot, nrow = 4)
+ggsave(filename = "../../../Dropbox/MPI/Moths/Plots/env_daily_moth_migration.png")
+ggarrange(r_windsp$plot, r_ws$plot,
+          r_cw$plot, r_airspeed$plot,
+          nrow = 4)
+ggsave(filename = "../../../Dropbox/MPI/Moths/Plots/wind_daily_moth_migration.png")
 
