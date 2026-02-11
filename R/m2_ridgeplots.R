@@ -136,9 +136,11 @@ r_airspeed
 # no obvious selection for migration night
 ggarrange(r_msl$plot, r_t2m$plot,
           r_tcc$plot, r_tp$plot, nrow = 4)
-ggsave(filename = "../../../Dropbox/MPI/Moths/Plots/env_daily_moth_migration.png")
+ggsave(filename = "../../../Dropbox/MPI/Moths/Plots/env_daily_moth_migration.png",
+       bg = "white")
 ggarrange(r_windsp$plot, r_ws$plot,
           r_cw$plot, r_airspeed$plot,
           nrow = 4)
-ggsave(filename = "../../../Dropbox/MPI/Moths/Plots/wind_daily_moth_migration.png")
+ggsave(filename = "../../../Dropbox/MPI/Moths/Plots/wind_daily_moth_migration.png",
+       bg = "white")
 
