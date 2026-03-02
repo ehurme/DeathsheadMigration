@@ -47,7 +47,7 @@ m2_wind <- calculate_wind_features(
   u_col_base = "u10",
   v_col_base = "v10",
   distance_col = "distance",
-  time_diff_col = "dt_prev",
+  time_diff_col = "dt",
   bearing_col = "azimuth",
   offsets = -2:2,
   offset_units = "days",
@@ -58,7 +58,7 @@ m2_wind <- calculate_wind_features(
   u_col_base = "u100",
   v_col_base = "v100",
   distance_col = "distance",
-  time_diff_col = "dt_prev",
+  time_diff_col = "dt",
   bearing_col = "azimuth",
   offsets = -2:2,
   offset_units = "days",
@@ -71,9 +71,10 @@ save(m2_env, m2_wind, file = "../../../Dropbox/MPI/Moths/Data/rdata/m2_env.robj"
 # library(tidyverse)
 # library(units)
 # # as.numeric(m2_env$dt) %>% hist(xlim = c(2*3600, 4*3600), breaks = 20000)
-# ggplot(m2_env %>% filter(as.numeric(dt) > 2.5*3600, as.numeric(dt) < 3.5 * 3600),
-#        aes(distance, u100_0h))+
-#   geom_point()
+ggplot(m2_wind %>% filter(as.numeric(dt) > 2.5*3600, as.numeric(dt) < 3.5 * 3600),
+       aes(distance, ws10_0h))+
+  geom_point()+
+  ylab("Wind support (m/s)")
 #
 # plot(m2_env$distance/m2_env$dt_prev, m2_env$u100_0h)
 # plot(m2_env$dist_prev/m2_env$dt_prev, m2_env$altitude_m)

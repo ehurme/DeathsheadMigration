@@ -4,16 +4,19 @@ library(move2)
 library(ggridges)
 library(ggpubr)
 
-load("../../../Dropbox/MPI/Moths/Data/rdata/moths_avg_night_env.robj")
+load("../../../Dropbox/MPI/Moths/Data/rdata/moths_avg_night_prev_loc_env.robj")
 
 source("../SigfoxTagPrep/R/plot_variable_env_ridges.R")
 
 # daily tolerance
 tolerance <- 6
 
+md_wind$dist_prev %>% hist(breaks = 100, xlim = c(0, 200))
+
 mig <- md_wind %>% as.data.frame() %>%
   filter(dt_prev > (24-tolerance)*3600, dt_prev < (24+tolerance) *3600,
-         abs(d_displacement) > 20) # 95 rows
+         dist_prev > 20) # 22 rows
+         #abs(d_displacement) > 20) # 17 rows
 
 
 # Total Precipitation ----
@@ -51,7 +54,7 @@ r_t2m <- plot_variable_env_ridges(
   data = mig,
   hours = c("-48h","-24h","0h","24h","48h"),
   env_name = "t2m",
-  env_component = "Total cloud cover",
+  env_component = "Temperature",
   transform = "temp_C",
   p_adjust = "holm",
   show_ns = FALSE,
