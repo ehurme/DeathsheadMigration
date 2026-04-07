@@ -44,7 +44,7 @@ for(hour in hours){
 summary(md_sunset)
 
 # calculate wind features
-source("./R/calculate_wind_features.R")
+source("../SigfoxTagPrep/R/calculate_wind_features.R")
 md_sunset <- calculate_wind_features(
   data = md_sunset,
   u_col_base = "u10",
@@ -102,3 +102,5 @@ md_sunset <- md_sunset %>%
 
 summary(md_sunset)
 save(md_sunset, file = "../../../Dropbox/MPI/Moths/Data/rdata/moths_sunset_env.robj")
+load("../../../Dropbox/MPI/Moths/Data/rdata/moths_sunset_env.robj")
+

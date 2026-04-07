@@ -5,15 +5,18 @@ library(ggridges)
 library(ggpubr)
 
 load("../../../Dropbox/MPI/Moths/Data/rdata/moths_avg_night_prev_loc_env.robj")
+load("../../../Dropbox/MPI/Moths/Data/rdata/moths_sunset_env.robj")
 
 source("../SigfoxTagPrep/R/plot_variable_env_ridges.R")
 
 # daily tolerance
 tolerance <- 6
 
-md_wind$dist_prev %>% hist(breaks = 100, xlim = c(0, 200))
+#md_wind$dist_prev %>% hist(breaks = 100, xlim = c(0, 200))
 
-mig <- md_wind %>% as.data.frame() %>%
+mig <- #md_wind %>%
+  md_sunset %>%
+  as.data.frame() %>%
   filter(dt_prev > (24-tolerance)*3600, dt_prev < (24+tolerance) *3600,
          dist_prev > 20) # 22 rows
          #abs(d_displacement) > 20) # 17 rows
@@ -138,7 +141,7 @@ r_airspeed
 
 # no obvious selection for migration night
 ggarrange(r_msl$plot, r_t2m$plot,
-          r_tcc$plot, r_tp$plot, nrow = 4)
+          r_tcc$plot, r_ws$plot, nrow = 4)
 ggsave(filename = "../../../Dropbox/MPI/Moths/Plots/env_daily_moth_migration.png",
        bg = "white")
 ggarrange(r_windsp$plot, r_ws$plot,
