@@ -53,4 +53,22 @@ ggplot()+
     legend.position = "bottom"
   )
 
+ml |> sf::st_drop_geometry() |>
+  group_by(individual_local_identifier) |>
+  reframe(max_displacement = max(displacement, na.rm = TRUE),
+          max_altitude = max(altitude_m, na.rm = TRUE)) -> m_displacement
+m_displacement$max_displacement |> hist(breaks = 30)
+m_displacement$max_altitude |> hist(breaks = 30)
 
+ids <- m_displacement$individual_local_identifier[m_displacement$max_displacement > 100]
+
+
+ggplot(ml |> filter(individual_local_identifier %in% ids),
+       aes(displacement, altitude_m))+
+  geom_ribbon(aes(ymax = elevation, ymin = 0), fill = "darkgray")+
+
+  geom_path()+
+  facet_wrap(~individual_local_identifier)+
+  ylab("Altitude (m asl)")+xlab("Displacement (km)")+
+  theme_bw()
+ggsave("../../../Dropbox/MPI/Moths/Plots/Moth_Migration_Altitude.pdf")
