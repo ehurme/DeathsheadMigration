@@ -14,6 +14,19 @@ save(moths, m, ml, md,
      file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2.robj")
 load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2.robj")
 
+ml$altitude_m %>% summary()
+m$external_temperature %>% summary()
+m$avg_temp %>% summary()
+m$min_3h_pressure %>% summary()
+m$vedba %>% summary()
+m$vedba_sum %>% summary()
+m$tinyfox_total_vedba %>% summary()
+
+md$external_temperature %>% summary()
+md$avg_temp %>% summary()
+md$daily_total_vedba_24h %>% summary()
+
+plot(as.numeric(ml$altitude_m), as.numeric(ml$avg_temp))
 
 ggplot()+
   geom_path(data = ml, aes(lon, lat, group = individual_local_identifier))+
@@ -60,13 +73,13 @@ ml |> sf::st_drop_geometry() |>
 m_displacement$max_displacement |> hist(breaks = 30)
 m_displacement$max_altitude |> hist(breaks = 30)
 
-ids <- m_displacement$individual_local_identifier[m_displacement$max_displacement > 100]
-
+ids <- m_displacement$individual_local_identifier[m_displacement$max_displacement > 100 &
+                                                    as.numeric(m_displacement$max_altitude) < 7000]
+ml$elevation[1:10]
 
 ggplot(ml |> filter(individual_local_identifier %in% ids),
-       aes(displacement, altitude_m))+
-  geom_ribbon(aes(ymax = elevation, ymin = 0), fill = "darkgray")+
-
+       aes(cum_dist_km, as.numeric(altitude_m)))+
+  #geom_ribbon(aes(ymax = elevation, ymin = 0), fill = "darkgray")+
   geom_path()+
   facet_wrap(~individual_local_identifier)+
   ylab("Altitude (m asl)")+xlab("Displacement (km)")+
