@@ -2,8 +2,16 @@ library(tidyverse)
 library(move2)
 library(units)
 library(sf)
+library(lubridate)
+library(mclust)
 
 source("../SigfoxTagPrep/R/import_nanofox_movebank.R")
+source("../SigfoxTagPrep/R/annotate_era5.R")
+source("../SigfoxTagPrep/R/calculate_wind_features.R")
+source("../SigfoxTagPrep/R/pressure_to_altitude_m.R")
+source("../SigfoxTagPrep/R/scan_night_wind_profile.R")
+source("../SigfoxTagPrep/R/lagerveld_flight_profile.R")
+source("../SigfoxTagPrep/R/extract_elevation_segments.R")
 
 # ── 0. Load ───────────────────────────────────────────────────────────────────
 # moths <- import_nanofox_movebank(study_id = 4588350807)
@@ -194,9 +202,122 @@ individual_night <- ml_night |>
     vedba_effort = if_else(tag_year == 2024L, vedba_effort_2024, vedba_effort)
   ) |>
   select(-vedba_effort_2024)
-# wind_support to be joined after ERA5/ECMWF annotation
 
-# ── 6. Visualisation ──────────────────────────────────────────────────────────
+# ── 6. ERA5 weather annotation ────────────────────────────────────────────────
+era5_dir <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
+p_levels <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
+
+# NanoFox reports tinyfox_pressure_min_last_24h; no GPS altitude column
+press_candidates <- c("barometric_pressure", "min_3h_pressure",
+                      "tag_pressure", "tinyfox_pressure_min_last_24h")
+pressure_col <- press_candidates[press_candidates %in% names(ml)][1]
+if (is.na(pressure_col)) {
+  pressure_col <- NULL
+  message("No tag pressure column found.")
+} else {
+  message("Using tag pressure column: ", pressure_col)
+}
+
+ml_annotated <- annotate_era5(
+  data                 = ml,
+  era5_dir             = era5_dir,
+  pressure_levels      = p_levels,
+  altitude_col         = NULL,
+  tag_pressure_col     = pressure_col,
+  compute_wind_support = TRUE,
+  verbose              = TRUE
+)
+
+# ── Find qualifying migration nights ──────────────────────────────────────────
+# min_displacement_km = 50: moths fly 50–200 km per night (lower than bats)
+good_nights <- find_complete_nights(
+  data                = ml_annotated,
+  pressure_levels     = p_levels,
+  min_displacement_km = 50,
+  min_coverage        = 0.5,
+  pressure_col        = pressure_col,
+  verbose             = TRUE
+)
+print(good_nights)
+
+cat("\nQualifying nights by individual:\n")
+print(table(good_nights$individual_local_identifier))
+
+# ── Join nightly wind support to individual-night modelling unit ──────────────
+wind_night <- ml_annotated |>
+  sf::st_drop_geometry() |>
+  mutate(night = as.Date(timestamp - hours(12))) |>
+  group_by(individual_local_identifier, night) |>
+  summarise(
+    wind_support_flight_mean = mean(wind_support_flight, na.rm = TRUE),
+    best_wind_support_mean   = mean(best_wind_support,   na.rm = TRUE),
+    at_best_wind_pct         = mean(at_best_wind,        na.rm = TRUE),
+    matched_pressure_mode    = {
+      lv <- matched_pressure_level[!is.na(matched_pressure_level)]
+      if (length(lv) > 0)
+        as.numeric(names(sort(table(lv), decreasing = TRUE)[1]))
+      else NA_real_
+    },
+    .groups = "drop"
+  )
+
+individual_night <- individual_night |>
+  left_join(wind_night, by = c("individual_local_identifier", "night"))
+
+# ── Generate wind-profile plots for qualifying nights ─────────────────────────
+# Acherontia atropos: large hawkmoth; Vmp ~ 4.5 m/s (Dreyer et al. 2021,
+# Science Advances), Vmr = Vmp × 3^(1/4) ≈ 5.9 m/s
+vmp_use <- 4.5
+vmr_use <- vmp_use * 3^(1/4)
+
+out_dir <- "../../../Dropbox/MPI/Moths/Plots/WindProfile/"
+
+for (i in seq_len(nrow(good_nights))) {
+  night_i <- good_nights[i, ]
+  message(
+    "\n[", i, "/", nrow(good_nights), "] ",
+    night_i$individual_local_identifier, "  ",
+    night_i$night_date,
+    "  (", night_i$displacement_km, " km, ",
+    round(night_i$era5_coverage * 100), "% ERA5 coverage)"
+  )
+  try({
+    scan_night_wind_profile(
+      data            = ml_annotated,
+      individual_id   = night_i$individual_local_identifier,
+      t_dep           = night_i$t_dep,
+      t_arr           = night_i$t_arr,
+      pressure_levels = p_levels,
+      pressure_col    = pressure_col,
+      vmp_sl_ms       = vmp_use,
+      vmr_sl_ms       = vmr_use,
+      species_label   = "Acherontia atropos",
+      elev_z          = 6,
+      buffer_deg      = 1.5,
+      out_path        = out_dir,
+      theme_dark      = FALSE,
+      verbose         = TRUE
+    )
+  })
+}
+
+# ── Wind-selection summary per individual ─────────────────────────────────────
+ml_annotated |>
+  sf::st_drop_geometry() |>
+  filter(!is.na(at_best_wind)) |>
+  group_by(individual_local_identifier) |>
+  summarise(
+    n_fixes          = n(),
+    pct_at_best_wind = round(mean(at_best_wind,        na.rm = TRUE) * 100, 1),
+    mean_ws_flight   = round(mean(wind_support_flight, na.rm = TRUE), 2),
+    mean_ws_best     = round(mean(best_wind_support,   na.rm = TRUE), 2),
+    mean_airspeed    = round(mean(airspeed_flight,     na.rm = TRUE), 2),
+    .groups = "drop"
+  ) |>
+  arrange(desc(pct_at_best_wind)) |>
+  print()
+
+# ── 7. Visualisation ──────────────────────────────────────────────────────────
 world        <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")
 extent_final <- terra::ext(0, 15, 40, 50)
 buffer_final <- 1
