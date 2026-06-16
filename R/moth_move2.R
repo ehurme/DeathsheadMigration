@@ -205,45 +205,329 @@ individual_night <- ml_night |>
 
 # ── 6. ERA5 weather annotation ────────────────────────────────────────────────
 era5_dir <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
-p_levels <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
+p_levels  <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
 
-# NanoFox reports tinyfox_pressure_min_last_24h; no GPS altitude column
-press_candidates <- c("barometric_pressure", "min_3h_pressure",
-                      "tag_pressure", "tinyfox_pressure_min_last_24h")
-pressure_col <- press_candidates[press_candidates %in% names(ml)][1]
-if (is.na(pressure_col)) {
-  pressure_col <- NULL
-  message("No tag pressure column found.")
-} else {
-  message("Using tag pressure column: ", pressure_col)
+# Acherontia atropos: Vmp ~ 4.5 m/s (Dreyer et al. 2021), Vmr = Vmp × 3^(1/4)
+vmp_use <- 4.5
+vmr_use <- vmp_use * 3^(1/4)
+vmp_sd  <- 1.0
+vmr_sd  <- 1.1
+out_dir <- "../../../Dropbox/MPI/Moths/Plots/WindProfile/"
+min_displacement_km <- 50
+
+# Incremental cache: ERA5 annotation is the slow step (~minutes per year).
+# Cached .rds files are checked before annotation; delete to force re-annotation.
+cache_dir <- "cache"
+if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
+
+# Helper: first candidate column present AND with at least one non-NA value
+.first_valid_col <- function(data, candidates, label) {
+  found <- Filter(function(col) col %in% names(data) && any(!is.na(data[[col]])),
+                  candidates)
+  if (length(found) == 0) { message("  No non-NA ", label, " column found."); return(NULL) }
+  message("  ", label, ": ", found[1])
+  found[1]
 }
 
-ml_annotated <- annotate_era5(
-  data                 = ml,
-  era5_dir             = era5_dir,
-  pressure_levels      = p_levels,
-  altitude_col         = NULL,
-  tag_pressure_col     = pressure_col,
-  compute_wind_support = TRUE,
-  verbose              = TRUE
+## ── 6a / 6b. Per-year column detection, pre-filter, and ERA5 annotation ───────
+# Firmware differs between 2024 and 2025 (different pressure/VeDBA/temp column
+# names), so each year is processed independently to ensure the correct columns
+# are selected.  Results are recombined after annotation.
+
+.annotate_year <- function(ml_yr, individual_night_yr, yr_label, cache_dir = NULL) {
+  message("\n── ", yr_label, " ──")
+  yr_df <- sf::st_drop_geometry(ml_yr)
+
+  # ── [1/4] Column detection ──────────────────────────────────────────────────
+  message("  [1/4] Detecting firmware columns")
+  # Column priority is firmware-specific: 2024 uses tinyfox_ prefixed daily
+  # aggregates; 2025 NanoFox uses per-message avg_temp / vedba_sum / min_pressure.
+  # max_altitude_m is present for both years but assumes fixed sea-level pressure
+  # (1013.25 hPa); annotate_era5() corrects this via ERA5 MSLP when available.
+  if (yr_label == "2024") {
+    press_cands <- c("tinyfox_pressure_min_last_24h", "min_pressure",
+                     "barometric_pressure", "tag_pressure")
+    alt_cands   <- c("max_altitude_m", "altitude_m", "altitude")
+    vedba_cands <- c("tinyfox_total_vedba", "tinyfox_diff_vedba",
+                     "tinyfox_vedba_rate", "vedba_sum", "vedba")
+    temp_cands  <- c("tinyfox_temperature_min_last_24h",
+                     "tinyfox_temperature_max_last_24h", "external_temperature")
+  } else {
+    press_cands <- c("min_pressure", "barometric_pressure", "min_3h_pressure",
+                     "tag_pressure", "tinyfox_pressure_min_last_24h")
+    alt_cands   <- c("max_altitude_m", "height_raw", "altitude_m")
+    vedba_cands <- c("vedba_sum", "vedba", "tinyfox_total_vedba")
+    temp_cands  <- c("avg_temp", "external_temperature",
+                     "tinyfox_temperature_max_last_24h",
+                     "tinyfox_temperature_min_last_24h")
+  }
+
+  pressure_col <- .first_valid_col(yr_df, press_cands, "tag pressure")
+  altitude_col <- .first_valid_col(yr_df, alt_cands,   "altitude")
+  vedba_col    <- .first_valid_col(yr_df, vedba_cands,  "VeDBA")
+  temp_col     <- .first_valid_col(yr_df, temp_cands,   "temperature")
+
+  # ── [2/4] Pre-filter to candidate migration nights ──────────────────────────
+  message("  [2/4] Pre-filtering to migration nights (>= ", min_displacement_km, " km)")
+  mig_nights <- individual_night_yr |>
+    filter(!is.na(nightly_disp_km), nightly_disp_km >= min_displacement_km) |>
+    select(individual_local_identifier, night)
+
+  message("        ", nrow(mig_nights), " candidate night(s) across ",
+          length(unique(mig_nights$individual_local_identifier)), " individual(s)")
+
+  if (nrow(mig_nights) == 0) {
+    warning("No migration nights for ", yr_label, ". Annotating full year.")
+    ml_mig <- ml_yr
+  } else {
+    keep_pairs <- mig_nights |>
+      transmute(individual_local_identifier,
+                dep_date = night, arr_date = night + 1L) |>
+      tidyr::pivot_longer(c(dep_date, arr_date), values_to = "keep_date") |>
+      select(individual_local_identifier, keep_date)
+
+    ml_mig <- ml_yr |>
+      mutate(.date = as.Date(timestamp)) |>
+      dplyr::filter(
+        paste(individual_local_identifier, .date) %in%
+          paste(keep_pairs$individual_local_identifier, keep_pairs$keep_date)
+      ) |>
+      select(-.date)
+
+    message("        Retained ", nrow(ml_mig), " / ", nrow(ml_yr), " rows for annotation")
+  }
+
+  # ── [3/4] ERA5 annotation ───────────────────────────────────────────────────
+  cache_file <- if (!is.null(cache_dir))
+    file.path(cache_dir, paste0("ml_era5_annotated_", yr_label, ".rds"))
+  else NULL
+
+  if (!is.null(cache_file) && file.exists(cache_file)) {
+    message("  [3/4] Loading ERA5 annotation from cache")
+    annotated <- readRDS(cache_file)
+    message("        ", nrow(annotated), " rows  [", basename(cache_file), "]")
+  } else {
+    message("  [3/4] ERA5 annotation")
+    annotated <- annotate_era5(
+      data                 = ml_mig,
+      era5_dir             = era5_dir,
+      pressure_levels      = p_levels,
+      altitude_col         = altitude_col,
+      tag_pressure_col     = pressure_col,
+      compute_wind_support = TRUE,
+      verbose              = TRUE
+    )
+    if (!is.null(cache_file)) {
+      saveRDS(annotated, cache_file)
+      message("        Cached → ", cache_file)
+    }
+  }
+
+  # ── [4/4] Done ──────────────────────────────────────────────────────────────
+  message("  [4/4] Done — ", nrow(annotated), " rows annotated")
+
+  list(
+    annotated    = annotated,
+    mig_nights   = mig_nights,
+    yr_df        = yr_df,
+    pressure_col = pressure_col,
+    altitude_col = altitude_col,
+    vedba_col    = vedba_col,
+    temp_col     = temp_col
+  )
+}
+
+res_2024 <- .annotate_year(
+  ml |> dplyr::filter(tag_year == 2024),
+  individual_night |> filter(tag_year == 2024),
+  "2024", cache_dir
+)
+res_2025 <- .annotate_year(
+  ml |> dplyr::filter(tag_year == 2025),
+  individual_night |> filter(tag_year == 2025),
+  "2025", cache_dir
 )
 
-# ── Find qualifying migration nights ──────────────────────────────────────────
-# min_displacement_km = 50: moths fly 50–200 km per night (lower than bats)
-good_nights <- find_complete_nights(
-  data                = ml_annotated,
+# Recombine — ERA5 columns are name-consistent; firmware-specific columns fill NA
+ml_annotated <- mt_stack(res_2024$annotated, res_2025$annotated,
+                         .track_combine = "check_unique")
+message("\nCombined annotated dataset: ", nrow(ml_annotated), " rows")
+ml_annotated |> summary()
+
+## ── Candidate migration nights overview plot ──────────────────────────────────
+ml_df        <- sf::st_drop_geometry(ml)
+mig_nights_df <- bind_rows(res_2024$mig_nights, res_2025$mig_nights)
+
+dep_locs <- ml_df |>
+  mutate(.date = as.Date(timestamp)) |>
+  inner_join(mig_nights_df |> rename(.date = night),
+             by = c("individual_local_identifier", ".date")) |>
+  group_by(individual_local_identifier, .date) |>
+  slice_max(timestamp, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(individual_local_identifier, dep_date = .date, dep_lon = lon, dep_lat = lat)
+
+arr_locs <- ml_df |>
+  mutate(.date = as.Date(timestamp)) |>
+  inner_join(
+    mig_nights_df |> transmute(individual_local_identifier, .date = night + 1L),
+    by = c("individual_local_identifier", ".date")
+  ) |>
+  group_by(individual_local_identifier, .date) |>
+  slice_min(timestamp, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(individual_local_identifier, arr_date = .date, arr_lon = lon, arr_lat = lat) |>
+  mutate(dep_date = arr_date - 1L)
+
+mig_events <- mig_nights_df |>
+  left_join(dep_locs, by = c("individual_local_identifier", "night" = "dep_date")) |>
+  left_join(arr_locs, by = c("individual_local_identifier", "night" = "dep_date"))
+
+all_stops <- bind_rows(
+  mig_events |> select(individual_local_identifier, date = night,    lon = dep_lon, lat = dep_lat),
+  mig_events |> select(individual_local_identifier, date = arr_date, lon = arr_lon, lat = arr_lat)
+) |>
+  distinct(individual_local_identifier, date, lon, lat) |>
+  arrange(individual_local_identifier, date) |>
+  group_by(individual_local_identifier) |>
+  mutate(stop_type = case_when(
+    row_number() == 1   ~ "first_dep",
+    row_number() == n() ~ "final_arr",
+    TRUE                ~ "stop"
+  )) |>
+  ungroup()
+
+world_cands <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")
+xlims_c <- range(ml_df$lon, na.rm = TRUE) + c(-1, 1)
+ylims_c <- range(ml_df$lat, na.rm = TRUE) + c(-1, 1)
+
+ts_window_start <- min(mig_events$night) - 1L
+ts_window_end   <- max(mig_events$arr_date, na.rm = TRUE) + 1L
+
+mig_shades <- mig_events |>
+  transmute(xmin = as.POSIXct(night), xmax = as.POSIXct(arr_date + 1L))
+
+.dark_ts_theme <- function() {
+  theme_minimal() +
+    theme(
+      plot.background  = element_rect(fill = "black", color = "black"),
+      panel.background = element_rect(fill = "grey10", color = NA),
+      panel.grid       = element_line(colour = "grey25"),
+      axis.text        = element_text(color = "grey70", size = 7),
+      axis.title       = element_text(color = "grey70", size = 8),
+      plot.title       = element_text(color = "white",  size = 9)
+    )
+}
+
+.add_shades <- function(p) {
+  if (nrow(mig_shades) > 0)
+    p + geom_rect(data = mig_shades,
+                  aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+                  fill = "#4488FF", alpha = 0.12, inherit.aes = FALSE)
+  else p
+}
+
+p_cand_map <- ggplot() +
+  geom_sf(data = world_cands, fill = "grey20", col = "grey40", linewidth = 0.2) +
+  geom_path(data = ml_df, aes(lon, lat, group = individual_local_identifier),
+            col = "grey60", linewidth = 0.3, alpha = 0.5) +
+  geom_segment(
+    data = mig_events |> filter(!is.na(dep_lon), !is.na(arr_lon)),
+    aes(x = dep_lon, y = dep_lat, xend = arr_lon, yend = arr_lat),
+    col = "white", linewidth = 0.8, linetype = "dashed",
+    arrow = arrow(length = unit(0.15, "cm"), type = "closed")
+  ) +
+  geom_point(data = all_stops |> filter(stop_type == "stop"),
+             aes(lon, lat), col = "white", size = 2.5, shape = 21, fill = "grey40") +
+  geom_point(data = all_stops |> filter(stop_type == "first_dep"),
+             aes(lon, lat), col = "#4DAF4A", size = 4, shape = 16) +
+  geom_point(data = all_stops |> filter(stop_type == "final_arr"),
+             aes(lon, lat), col = "#FF7F00", size = 4, shape = 17) +
+  geom_label(data = all_stops |> filter(!is.na(lon)),
+             aes(lon, lat, label = format(date, "%m-%d")),
+             size = 2.5, alpha = 0.75, fill = "black", color = "white",
+             label.size = 0, nudge_y = 0.4) +
+  coord_sf(xlim = xlims_c, ylim = ylims_c, expand = FALSE) +
+  labs(title   = paste0(nrow(mig_events), " candidate migration night(s) — Acherontia atropos"),
+       x = "Longitude", y = "Latitude",
+       caption = "Green ● first dep  |  White ● stop  |  Orange ▲ final arr") +
+  theme_minimal() +
+  theme(
+    plot.background  = element_rect(fill = "black", color = "black"),
+    panel.background = element_rect(fill = "grey10", color = NA),
+    panel.grid       = element_line(colour = "grey25"),
+    axis.text        = element_text(color = "grey70", size = 8),
+    axis.title       = element_text(color = "grey70"),
+    plot.title       = element_text(color = "white"),
+    plot.caption     = element_text(color = "grey60")
+  )
+
+# Sensor time-series panels built per year so each year uses its own firmware
+# column — avoids cross-year NA artefacts from the combined dataset
+.make_sensor_panels <- function(res, yr_label) {
+  ts_yr <- res$yr_df |>
+    filter(as.Date(timestamp) >= ts_window_start,
+           as.Date(timestamp) <= ts_window_end)
+  panels <- list()
+  for (col_info in list(
+    list(col = res$vedba_col,     col_y = "VeDBA",          colour = "#E69F00"),
+    list(col = res$temp_col,      col_y = "Temp (°C)",      colour = "#56B4E9"),
+    list(col = res$pressure_col,  col_y = "Pressure (hPa)", colour = "#009E73")
+  )) {
+    col <- col_info$col
+    if (!is.null(col) && col %in% names(ts_yr)) {
+      p <- ggplot(ts_yr |> filter(!is.na(.data[[col]])),
+                  aes(as.POSIXct(timestamp), .data[[col]])) +
+        geom_line(col = col_info$colour, linewidth = 0.6) +
+        geom_point(col = col_info$colour, size = 1.2) +
+        labs(x = NULL, y = paste0(col_info$col_y, " (", yr_label, ")")) +
+        .dark_ts_theme()
+      panels[[paste0(col_info$col_y, "_", yr_label)]] <- .add_shades(p)
+    }
+  }
+  panels
+}
+
+sensor_panels <- c(
+  .make_sensor_panels(res_2024, "2024"),
+  .make_sensor_panels(res_2025, "2025")
+)
+
+if (length(sensor_panels) == 0) {
+  print(p_cand_map)
+} else {
+  library(cowplot)
+  ts_stack     <- cowplot::plot_grid(plotlist = sensor_panels, ncol = 1, align = "v")
+  p_candidates <- cowplot::plot_grid(p_cand_map, ts_stack, ncol = 2, rel_widths = c(1.2, 1))
+  print(p_candidates)
+}
+
+## ── Find qualifying migration nights (per year → combined) ────────────────────
+# Run separately so each year passes the correct firmware pressure column to
+# find_complete_nights(); pressure_col_used in the output is then correct per row.
+good_nights_2024 <- find_complete_nights(
+  data                = res_2024$annotated,
   pressure_levels     = p_levels,
-  min_displacement_km = 50,
+  min_displacement_km = min_displacement_km,
   min_coverage        = 0.5,
-  pressure_col        = pressure_col,
+  pressure_col        = res_2024$pressure_col,
   verbose             = TRUE
 )
+good_nights_2025 <- find_complete_nights(
+  data                = res_2025$annotated,
+  pressure_levels     = p_levels,
+  min_displacement_km = min_displacement_km,
+  min_coverage        = 0.5,
+  pressure_col        = res_2025$pressure_col,
+  verbose             = TRUE
+)
+good_nights <- bind_rows(good_nights_2024, good_nights_2025)
 print(good_nights)
 
 cat("\nQualifying nights by individual:\n")
 print(table(good_nights$individual_local_identifier))
 
-# ── Join nightly wind support to individual-night modelling unit ──────────────
+## ── Join nightly wind support to individual-night modelling unit ──────────────
 wind_night <- ml_annotated |>
   sf::st_drop_geometry() |>
   mutate(night = as.Date(timestamp - hours(12))) |>
@@ -264,14 +548,13 @@ wind_night <- ml_annotated |>
 individual_night <- individual_night |>
   left_join(wind_night, by = c("individual_local_identifier", "night"))
 
-# ── Generate wind-profile plots for qualifying nights ─────────────────────────
-# Acherontia atropos: large hawkmoth; Vmp ~ 4.5 m/s (Dreyer et al. 2021,
-# Science Advances), Vmr = Vmp × 3^(1/4) ≈ 5.9 m/s
-vmp_use <- 4.5
-vmr_use <- vmp_use * 3^(1/4)
+saveRDS(individual_night, file.path(cache_dir, "individual_night_wind.rds"))
+saveRDS(good_nights,      file.path(cache_dir, "good_nights.rds"))
+message("Saved individual_night + good_nights to cache/")
 
-out_dir <- "../../../Dropbox/MPI/Moths/Plots/WindProfile/"
-
+## ── Generate wind-profile plots for qualifying nights ─────────────────────────
+# pressure_col_used is returned by find_complete_nights — correct per year
+pb_plots <- utils::txtProgressBar(min = 0, max = nrow(good_nights), style = 3)
 for (i in seq_len(nrow(good_nights))) {
   night_i <- good_nights[i, ]
   message(
@@ -288,9 +571,11 @@ for (i in seq_len(nrow(good_nights))) {
       t_dep           = night_i$t_dep,
       t_arr           = night_i$t_arr,
       pressure_levels = p_levels,
-      pressure_col    = pressure_col,
+      pressure_col    = night_i$pressure_col_used,
       vmp_sl_ms       = vmp_use,
       vmr_sl_ms       = vmr_use,
+      vmp_sd_ms       = vmp_sd,
+      vmr_sd_ms       = vmr_sd,
       species_label   = "Acherontia atropos",
       elev_z          = 6,
       buffer_deg      = 1.5,
@@ -299,9 +584,11 @@ for (i in seq_len(nrow(good_nights))) {
       verbose         = TRUE
     )
   })
+  utils::setTxtProgressBar(pb_plots, i)
 }
+close(pb_plots)
 
-# ── Wind-selection summary per individual ─────────────────────────────────────
+## ── Wind-selection summary per individual ─────────────────────────────────────
 ml_annotated |>
   sf::st_drop_geometry() |>
   filter(!is.na(at_best_wind)) |>
