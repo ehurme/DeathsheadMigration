@@ -213,7 +213,9 @@ vmr_use <- vmp_use * 3^(1/4)
 vmp_sd  <- 1.0
 vmr_sd  <- 1.1
 out_dir <- "../../../Dropbox/MPI/Moths/Plots/WindProfile/"
-min_displacement_km <- 50
+min_displacement_km <- 50 
+# TODO how do we define this threshold? 
+# TODO what was the minimum migration distance in the Menz paper? 
 
 # Incremental cache: ERA5 annotation is the slow step (~minutes per year).
 # Cached .rds files are checked before annotation; delete to force re-annotation.
@@ -296,6 +298,7 @@ if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
 
     message("        Retained ", nrow(ml_mig), " / ", nrow(ml_yr), " rows for annotation")
   }
+  print(ml_mig)
 
   # ── [3/4] ERA5 annotation ───────────────────────────────────────────────────
   cache_file <- if (!is.null(cache_dir))
@@ -339,11 +342,11 @@ if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
 
 res_2024 <- .annotate_year(
   ml |> dplyr::filter(tag_year == 2024),
-  individual_night |> filter(tag_year == 2024),
+  individual_night |> filter(tag_year == 2024, individual_local_identifier == "Ach_atr_2024_1210BBA"),
   "2024", cache_dir
 )
 res_2025 <- .annotate_year(
-  ml |> dplyr::filter(tag_year == 2025),
+  ml |> dplyr::filter(tag_year == 2025, individual_local_identifier == "Ach_atr_2025_9ED91B"),
   individual_night |> filter(tag_year == 2025),
   "2025", cache_dir
 )
