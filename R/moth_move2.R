@@ -51,8 +51,14 @@ ml <- ml |>
   left_join(deploy_coords, by = "individual_local_identifier") |>
   mutate(
     tag_year            = year(deploy_on_timestamp),
-    bearing_from_deploy = bearing_gc(deploy_lon, deploy_lat, lon, lat)
+    bearing_from_deploy = bearing_gc(deploy_lon, deploy_lat, lon, lat),
+    bearing = bearing_gc(dplyr::lag(lon), dplyr::lag(lat), lon, lat), # orientation from previous location
+    ground_speed = (dist_prev)/dt_prev*1000 # speed from previous location  
   )
+
+ml$bearing |> hist()
+ml$dist_prev |> hist()
+ml$ground_speed |> hist(breaks = 1000)
 
 m_df  <- m  |> sf::st_drop_geometry() |> mutate(tag_year = year(deploy_on_timestamp))
 md_df <- md |> sf::st_drop_geometry() |> mutate(tag_year = year(deploy_on_timestamp))
@@ -141,11 +147,13 @@ md_2024 <- md_df |>
     act_pct_per_day = tinyfox_activity_percent_last_24h / pmax(days_since_last, 1)
   ) |>
   ungroup()
+# md_2024$vedba_per_day |> plot()
 
 vedba_thresh_2024 <- md_2024 |>
   filter(vedba_per_day > 0, !is.na(vedba_per_day)) |>
   summarise(th = median(vedba_per_day)) |>
   pull(th)
+
 
 md_2024 <- md_2024 |>
   mutate(flight_bout = !is.na(vedba_per_day) & vedba_per_day >= vedba_thresh_2024)
@@ -222,6 +230,12 @@ min_displacement_km <- 50
 cache_dir <- "cache"
 if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
 
+# ── Cache invalidation ──────────────────────────────────────────────────────
+# Delete year caches here to force re-annotation (e.g. after adding individuals
+# or changing the pre-filter).  Comment out once the cache is current.
+file.remove(file.path(cache_dir, "ml_era5_annotated_2024.rds"))
+file.remove(file.path(cache_dir, "ml_era5_annotated_2025.rds"))
+
 # Helper: first candidate column present AND with at least one non-NA value
 .first_valid_col <- function(data, candidates, label) {
   found <- Filter(function(col) col %in% names(data) && any(!is.na(data[[col]])),
@@ -259,7 +273,8 @@ if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
                      "tag_pressure", "tinyfox_pressure_min_last_24h")
     alt_cands   <- c("max_altitude_m", "height_raw", "altitude_m")
     vedba_cands <- c("vedba_sum", "vedba", "tinyfox_total_vedba")
-    temp_cands  <- c("avg_temp", "external_temperature",
+    temp_cands  <- c("avg_temp", "external_temperature", "temperature",
+                     "tag_temperature", "ambient_temperature",
                      "tinyfox_temperature_max_last_24h",
                      "tinyfox_temperature_min_last_24h")
   }
@@ -342,11 +357,11 @@ if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
 
 res_2024 <- .annotate_year(
   ml |> dplyr::filter(tag_year == 2024),
-  individual_night |> filter(tag_year == 2024, individual_local_identifier == "Ach_atr_2024_1210BBA"),
+  individual_night |> filter(tag_year == 2024),
   "2024", cache_dir
 )
 res_2025 <- .annotate_year(
-  ml |> dplyr::filter(tag_year == 2025, individual_local_identifier == "Ach_atr_2025_9ED91B"),
+  ml |> dplyr::filter(tag_year == 2025),
   individual_night |> filter(tag_year == 2025),
   "2025", cache_dir
 )
@@ -512,7 +527,7 @@ good_nights_2024 <- find_complete_nights(
   data                = res_2024$annotated,
   pressure_levels     = p_levels,
   min_displacement_km = min_displacement_km,
-  min_coverage        = 0.5,
+  min_coverage        = 0.25,
   pressure_col        = res_2024$pressure_col,
   verbose             = TRUE
 )
@@ -520,7 +535,7 @@ good_nights_2025 <- find_complete_nights(
   data                = res_2025$annotated,
   pressure_levels     = p_levels,
   min_displacement_km = min_displacement_km,
-  min_coverage        = 0.5,
+  min_coverage        = 0.25,
   pressure_col        = res_2025$pressure_col,
   verbose             = TRUE
 )
@@ -537,6 +552,9 @@ wind_night <- ml_annotated |>
   group_by(individual_local_identifier, night) |>
   summarise(
     wind_support_flight_mean = mean(wind_support_flight, na.rm = TRUE),
+    crosswind_flight_mean    = mean(crosswind_flight,    na.rm = TRUE),
+    wind_speed_flight_mean   = mean(wind_speed_flight,   na.rm = TRUE),
+    airspeed_flight_mean     = mean(airspeed_flight,     na.rm = TRUE),
     best_wind_support_mean   = mean(best_wind_support,   na.rm = TRUE),
     at_best_wind_pct         = mean(at_best_wind,        na.rm = TRUE),
     matched_pressure_mode    = {
@@ -597,15 +615,149 @@ ml_annotated |>
   filter(!is.na(at_best_wind)) |>
   group_by(individual_local_identifier) |>
   summarise(
-    n_fixes          = n(),
-    pct_at_best_wind = round(mean(at_best_wind,        na.rm = TRUE) * 100, 1),
-    mean_ws_flight   = round(mean(wind_support_flight, na.rm = TRUE), 2),
-    mean_ws_best     = round(mean(best_wind_support,   na.rm = TRUE), 2),
-    mean_airspeed    = round(mean(airspeed_flight,     na.rm = TRUE), 2),
+    n_fixes           = n(),
+    pct_at_best_wind  = round(mean(at_best_wind,        na.rm = TRUE) * 100, 1),
+    mean_ws_flight    = round(mean(wind_support_flight, na.rm = TRUE), 2),
+    mean_cw_flight    = round(mean(crosswind_flight,    na.rm = TRUE), 2),
+    mean_spd_flight   = round(mean(wind_speed_flight,   na.rm = TRUE), 2),
+    mean_ws_best      = round(mean(best_wind_support,   na.rm = TRUE), 2),
+    mean_airspeed     = round(mean(airspeed_flight,     na.rm = TRUE), 2),
     .groups = "drop"
   ) |>
   arrange(desc(pct_at_best_wind)) |>
   print()
+
+## ── Wind selectivity: overall multi-night summary plot ───────────────────────
+# Compare wind support at (a) random level, (b) actual flight level, (c) best level.
+# Null expectation = mean across all available pressure levels per fix.
+if (nrow(good_nights) > 0 && !is.null(ml_annotated) && nrow(ml_annotated) > 0) {
+  ws_lvl_cols <- paste0("wind_support_", p_levels)
+  df_annotated <- as.data.frame(sf::st_drop_geometry(ml_annotated))
+  ws_lvl_cols  <- ws_lvl_cols[ws_lvl_cols %in% names(df_annotated)]
+
+  # ── Diagnostics ──
+  message("ws_lvl_cols found: ", paste(ws_lvl_cols, collapse = ", "))
+  if (length(ws_lvl_cols) > 0)
+    message("class of ", ws_lvl_cols[1], ": ", class(df_annotated[[ws_lvl_cols[1]]]),
+            "  range: ", paste(round(range(df_annotated[[ws_lvl_cols[1]]], na.rm = TRUE), 2), collapse = " – "))
+  message("wind_support_flight class: ", class(df_annotated$wind_support_flight),
+          "  range: ", paste(round(range(as.numeric(df_annotated$wind_support_flight), na.rm = TRUE), 2), collapse = " – "))
+  message("best_wind_support class: ", class(df_annotated$best_wind_support),
+          "  range: ", paste(round(range(as.numeric(df_annotated$best_wind_support), na.rm = TRUE), 2), collapse = " – "))
+  message("at_best_wind: ", sum(!is.na(df_annotated$at_best_wind)), " non-NA / ", nrow(df_annotated), " total",
+          "  class: ", class(df_annotated$at_best_wind))
+  message("good_nights rows: ", nrow(good_nights),
+          "  t_dep class: ", class(good_nights$t_dep))
+  # ── End diagnostics ──
+
+  mig_fixes <- lapply(seq_len(nrow(good_nights)), function(i) {
+    ni <- good_nights[i, ]
+    df_annotated |>
+      filter(
+        individual_local_identifier == ni$individual_local_identifier,
+        timestamp >= ni$t_dep,
+        timestamp <= ni$t_arr
+      ) |>
+      mutate(night_date = ni$night_date)
+  }) |> bind_rows()
+
+  message("mig_fixes rows: ", nrow(mig_fixes))
+
+  if (nrow(mig_fixes) > 0 && length(ws_lvl_cols) > 0) {
+    null_mat <- as.matrix(mig_fixes[, ws_lvl_cols, drop = FALSE])
+    message("null_mat range: ", paste(round(range(null_mat, na.rm = TRUE), 2), collapse = " – "))
+    mig_fixes$ws_null <- rowMeans(null_mat, na.rm = TRUE)
+
+    ws_night <- mig_fixes |>
+      filter(!is.na(wind_support_flight)) |>
+      group_by(individual_local_identifier, night_date) |>
+      summarise(
+        ws_flight   = mean(wind_support_flight, na.rm = TRUE),
+        ws_best     = mean(best_wind_support,   na.rm = TRUE),
+        ws_null     = mean(ws_null,             na.rm = TRUE),
+        at_best_pct = mean(at_best_wind,        na.rm = TRUE) * 100,
+        n_fixes     = n(),
+        .groups     = "drop"
+      )
+
+    ws_long <- ws_night |>
+      select(individual_local_identifier, night_date,
+             `Random\n(mean levels)` = ws_null,
+             `Observed\n(flight level)` = ws_flight,
+             `Best available` = ws_best) |>
+      pivot_longer(-c(individual_local_identifier, night_date),
+                   names_to = "source", values_to = "ws_ms") |>
+      mutate(source = factor(source,
+                             levels = c("Random\n(mean levels)",
+                                        "Observed\n(flight level)",
+                                        "Best available")))
+
+    p_ws_comp <- ggplot(ws_long, aes(source, ws_ms)) +
+      geom_line(aes(group = paste(individual_local_identifier, night_date)),
+                col = "grey70", linewidth = 0.5) +
+      geom_boxplot(aes(fill = source), alpha = 0.6, width = 0.4, outlier.shape = NA) +
+      geom_jitter(aes(col = individual_local_identifier), width = 0.07, size = 2.5) +
+      geom_hline(yintercept = 0, linetype = "dashed", col = "grey40") +
+      scale_fill_manual(values = c("grey70", "#E69F00", "#009E73"), guide = "none") +
+      labs(
+        title    = expression(italic("Acherontia atropos") ~ "— wind support during migration"),
+        subtitle = sprintf("%d qualifying nights, %d individuals",
+                           nrow(ws_night),
+                           length(unique(ws_night$individual_local_identifier))),
+        x = NULL, y = "Mean nightly wind support (m/s)",
+        col = "Individual"
+      ) +
+      theme_bw(base_size = 12)
+
+    # Panel B: % of fixes at optimal pressure level vs chance
+    # (only available when flight pressure is recorded; NanoFox 2025 omits it)
+    at_best_data <- ws_night |> filter(!is.nan(at_best_pct) & !is.na(at_best_pct))
+
+    library(cowplot)
+    if (nrow(at_best_data) > 0) {
+      chance_pct <- 100 / length(p_levels)
+
+      p_at_best <- ggplot(at_best_data,
+                          aes(x = reorder(individual_local_identifier, at_best_pct),
+                              y = at_best_pct,
+                              fill = individual_local_identifier)) +
+        geom_col(alpha = 0.8, show.legend = FALSE) +
+        geom_hline(yintercept = chance_pct, linetype = "dashed", col = "grey40") +
+        annotate("text", x = 0.6, y = chance_pct,
+                 label = sprintf("Chance (%.0f%%)", chance_pct),
+                 hjust = 0, vjust = -0.4, col = "grey40", size = 3.5) +
+        scale_fill_viridis_d() +
+        coord_flip() +
+        labs(
+          title = "% fixes at optimal wind level",
+          x     = NULL,
+          y     = "% of migration-night fixes at best pressure level"
+        ) +
+        theme_bw(base_size = 12)
+
+      p_selectivity <- cowplot::plot_grid(p_ws_comp, p_at_best,
+                                          ncol = 2, rel_widths = c(1.6, 1),
+                                          labels = c("A", "B"))
+    } else {
+      message("at_best_wind all NA (no flight pressure recorded) — saving panel A only")
+      p_selectivity <- p_ws_comp
+    }
+    print(p_selectivity)
+    ggsave(file.path(out_dir, "wind_selectivity_summary.pdf"),
+           p_selectivity, width = 14, height = 6)
+    message(sprintf("Saved: %s", file.path(out_dir, "wind_selectivity_summary.pdf")))
+
+    # Simple Wilcoxon test: is observed wind support greater than random?
+    if (nrow(ws_night) >= 3) {
+      wt <- wilcox.test(ws_night$ws_flight, ws_night$ws_null,
+                        paired = TRUE, alternative = "greater")
+      message(sprintf(
+        "Wilcoxon signed-rank (observed > random): V = %.0f, p = %.4f, n = %d nights",
+        wt$statistic, wt$p.value, nrow(ws_night)
+      ))
+    }
+  }
+}
 
 # ── 7. Visualisation ──────────────────────────────────────────────────────────
 world        <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")
@@ -653,3 +805,10 @@ ggplot(
   ylab("Altitude (m asl)") + xlab("Net displacement from release (km)") +
   theme_bw()
 ggsave("../../../Dropbox/MPI/Moths/Plots/Moth_Migration_Altitude.pdf")
+
+
+# Does total nightly altitude above ground predict distance traveled?
+ml$max_altitude_m |> summary(na.rm = TRUE)
+md$altitude_m |> summary(na.rm = TRUE)
+md$daily_alt_night_max_m |> summary()
+plot(md$daily_alt_night_max_m)
