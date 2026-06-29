@@ -211,6 +211,17 @@ individual_night <- ml_night |>
   ) |>
   select(-vedba_effort_2024)
 
+# TODO scan track
+# library(move2)
+# mt_track_id_column(moths)
+# moths <- mt_as_track_attribute(moths, "deployment_id", .keep = TRUE)
+# source("../SigfoxTagPrep/R/scantrack.R")
+# scan_tracks(bats_full = moths, 
+#   bats_daily = md,
+#   bats_loc = ml, 
+#   out_dir = "../../../Dropbox/MPI/Moths/Plots/ScanTrack/")
+
+
 # ── 6. ERA5 weather annotation ────────────────────────────────────────────────
 era5_dir <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
 p_levels  <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
