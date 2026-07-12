@@ -14,11 +14,11 @@ source("../SigfoxTagPrep/R/lagerveld_flight_profile.R")
 source("../SigfoxTagPrep/R/extract_elevation_segments.R")
 
 # ── 0. Load ───────────────────────────────────────────────────────────────────
-# moths <- import_nanofox_movebank(study_id = 4588350807)
-# m <- moths$full; ml <- moths$location; md <- moths$daily
-# save(moths, m, ml, md,
-#      file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2.robj")
-load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2.robj")
+moths <- import_nanofox_movebank(study_id = 4588350807)
+m <- moths$full; ml <- moths$location; md <- moths$daily
+save(moths, m, ml, md,
+     file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260710.robj")
+load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260710.robj")
 
 # Great-circle initial bearing, degrees CW from N
 bearing_gc <- function(lon1, lat1, lon2, lat2) {
@@ -232,9 +232,9 @@ if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
 
 # ── Cache invalidation ──────────────────────────────────────────────────────
 # Delete year caches here to force re-annotation (e.g. after adding individuals
-# or changing the pre-filter).  Comment out once the cache is current.
-file.remove(file.path(cache_dir, "ml_era5_annotated_2024.rds"))
-file.remove(file.path(cache_dir, "ml_era5_annotated_2025.rds"))
+# or changing the pre-filter).  Uncomment to force re-annotation.
+# file.remove(file.path(cache_dir, "ml_era5_annotated_2024.rds"))
+# file.remove(file.path(cache_dir, "ml_era5_annotated_2025.rds"))
 
 # Helper: first candidate column present AND with at least one non-NA value
 .first_valid_col <- function(data, candidates, label) {
