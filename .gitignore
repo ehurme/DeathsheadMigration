@@ -38,3 +38,6 @@ carto_dark_no_labels.png
 esri_world_dark_gray_base.png
 maptiler_backdrop.png
 maptiler_satellite.png
+*.rds
+*.csv
+*.pdf
