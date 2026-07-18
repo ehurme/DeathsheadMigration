@@ -42,3 +42,5 @@ maptiler_satellite.png
 *.prj
 *.shp
 *.shx
+*.csv
+*.png
