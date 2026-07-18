@@ -44,3 +44,6 @@ maptiler_satellite.png
 *.shx
 *.csv
 *.png
+*.rds
+*.csv
+*.pdf

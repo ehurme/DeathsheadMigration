@@ -1,0 +1,440 @@
+# =============================================================================
+# moth_ALAN_migration.R
+#
+# Extract the artificial-light-at-night (ALAN) exposure moths experience
+# during their migration flights, by interpolating each migration-night
+# track across the monthly VIIRS avg_rad geotiffs, and compare it against
+# random-bearing "available" segments rotated around the same departure
+# point (same start location + same step distances, random heading) to
+# test whether moths select for/against lit areas during migration.
+# =============================================================================
+
+library(tidyverse)
+library(move2)
+library(sf)
+library(terra)
+library(tidyterra)
+library(lubridate)
+library(geosphere)
+library(rnaturalearth)
+
+set.seed(42)
+
+# Dropbox locks files briefly while syncing/hashing right after a write, so a
+# ggsave() immediately after a previous one into the same synced folder can
+# hit "cannot open file". Retry through the transient lock instead of failing.
+save_plot_retry <- function(filename, plot, ..., max_tries = 6, wait_s = 3) {
+  for (attempt in seq_len(max_tries)) {
+    ok <- tryCatch({ ggsave(filename, plot, ...); TRUE },
+                   error = function(e) {
+                     if (attempt == max_tries) stop(e)
+                     message("  ", basename(filename), " locked (attempt ", attempt,
+                             "/", max_tries, "), retrying in ", wait_s, "s")
+                     Sys.sleep(wait_s)
+                     FALSE
+                   })
+    if (ok) break
+  }
+}
+
+## ---- Config ------------------------------------------------------------
+# Absolute Dropbox root (relative "../../../Dropbox" traversal is fragile —
+# it resolves under different roots depending on how/where R is launched).
+dropbox_moths <- "C:/Users/Edward/Dropbox/MPI/Moths"
+alan_dir  <- file.path(dropbox_moths, "Data/ALAN")
+out_dir   <- file.path(dropbox_moths, "Plots/ALAN/")
+cache_dir <- "cache"
+if (!dir.exists(out_dir))   dir.create(out_dir,   recursive = TRUE)
+if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
+
+min_displacement_km <- 50   # migration-night threshold, same rule as moth_move2.R
+step_m              <- 250  # interpolation spacing along track (~1 VIIRS pixel)
+n_random             <- 25   # random-bearing replicate paths per migration night
+dark_threshold       <- 0.5  # nW/cm2/sr "lit" cutoff (Falchi-style; adjust as needed)
+map_n_random         <- 5    # random replicates/night kept for mapping (visual clutter control)
+map_buffer_deg       <- 0.3  # bbox buffer around plotted paths
+
+## ---- 0. Load movement data ----------------------------------------------
+load(file.path(dropbox_moths, "Data/movebank/moths24_25_move2_20260710.robj"))
+ml_df <- ml |> sf::st_drop_geometry() |> tibble::as_tibble()
+
+## ---- 1. ALAN raster catalogue (monthly VIIRS composites) ----------------
+alan_files <- list.files(alan_dir, pattern = "^VIIRS_avg_rad_Europe_.*\\.tif$",
+                         full.names = TRUE)
+alan_catalog <- tibble(
+  file = alan_files,
+  date = as.Date(str_extract(basename(alan_files), "\\d{4}-\\d{2}-\\d{2}"))
+) |> arrange(date)
+
+alan_rasters <- setNames(lapply(alan_catalog$file, terra::rast), alan_catalog$file)
+
+message(nrow(alan_catalog), " ALAN geotiffs found: ",
+        format(min(alan_catalog$date)), " to ", format(max(alan_catalog$date)))
+
+nearest_alan_idx <- function(dates) {
+  vapply(dates, function(d) which.min(abs(as.numeric(d - alan_catalog$date))),
+        integer(1))
+}
+
+# Batched extraction: group points by nearest ALAN file, one terra::extract()
+# call per file rather than per point.
+extract_alan <- function(lon, lat, timestamp) {
+  idx <- nearest_alan_idx(as.Date(timestamp))
+  out <- rep(NA_real_, length(lon))
+  for (i in sort(unique(idx))) {
+    sel <- which(idx == i)
+    r   <- alan_rasters[[alan_catalog$file[i]]]
+    pts <- terra::vect(data.frame(x = lon[sel], y = lat[sel]),
+                       geom = c("x", "y"), crs = "EPSG:4326")
+    out[sel] <- terra::extract(r, pts, ID = FALSE)[[1]]
+  }
+  out
+}
+
+## ---- 2. Identify migration-night segments (same rule as moth_move2.R) ---
+migration_nights <- ml_df |>
+  mutate(night = as.Date(timestamp - hours(12))) |>
+  group_by(individual_local_identifier, night) |>
+  summarise(
+    n_fixes         = n(),
+    disp_start_km   = displacement[which.min(timestamp)],
+    disp_end_km     = displacement[which.max(timestamp)],
+    nightly_disp_km = disp_end_km - disp_start_km,
+    .groups = "drop"
+  ) |>
+  filter(nightly_disp_km >= min_displacement_km, n_fixes >= 2) |>
+  mutate(segment_id = row_number())
+
+message(nrow(migration_nights), " migration-night segment(s) across ",
+        length(unique(migration_nights$individual_local_identifier)), " individual(s)")
+
+## ---- 3. Great-circle track interpolation --------------------------------
+# Interpolates between consecutive fixes at ~step_m spacing; point
+# timestamps are linearly interpolated (for raster-date matching only).
+interpolate_path <- function(lon, lat, timestamp, step_m = 250) {
+  o   <- order(timestamp)
+  lon <- lon[o]; lat <- lat[o]; timestamp <- timestamp[o]
+  n   <- length(lon)
+  if (n < 2) return(NULL)
+
+  segs <- lapply(seq_len(n - 1), function(i) {
+    p1  <- c(lon[i],   lat[i])
+    p2  <- c(lon[i+1], lat[i+1])
+    d_m <- geosphere::distGeo(p1, p2)
+    if (!is.finite(d_m) || d_m < 1) {
+      return(tibble(lon = p1[1], lat = p1[2], timestamp = timestamp[i]))
+    }
+    n_int <- max(1, ceiling(d_m / step_m))
+    pts   <- geosphere::gcIntermediate(p1, p2, n = n_int, addStartEnd = TRUE, sp = FALSE)
+    frac  <- seq(0, 1, length.out = nrow(pts))
+    tibble(
+      lon       = pts[, 1],
+      lat       = pts[, 2],
+      timestamp = timestamp[i] +
+        frac * as.numeric(difftime(timestamp[i + 1], timestamp[i], units = "secs"))
+    ) |> slice(-n())   # drop last point; re-added as first point of next segment
+  })
+
+  bind_rows(segs, tibble(lon = lon[n], lat = lat[n], timestamp = timestamp[n]))
+}
+
+## ---- 4. Per-track ALAN summary helper -----------------------------------
+summarise_alan <- function(vals, path_km) {
+  tibble(
+    n_points    = length(vals),
+    n_valid     = sum(!is.na(vals)),
+    mean_alan   = mean(vals, na.rm = TRUE),
+    median_alan = median(vals, na.rm = TRUE),
+    sd_alan     = sd(vals, na.rm = TRUE),
+    max_alan    = suppressWarnings(max(vals, na.rm = TRUE)),
+    pct_lit     = mean(vals >= dark_threshold, na.rm = TRUE) * 100,
+    path_km     = path_km
+  )
+}
+
+## ---- 5. Extract ALAN along real tracks + random-bearing replicates ------
+# Random replicates rotate the whole fix sequence rigidly around the fixed
+# departure point (same step distances from the start, random heading) —
+# a "similar area" null model: same region, same flight effort, random
+# direction — used to test ALAN selection/avoidance against real headings.
+real_results   <- vector("list", nrow(migration_nights))
+random_results <- vector("list", nrow(migration_nights) * n_random)
+real_paths     <- vector("list", nrow(migration_nights))
+random_paths   <- vector("list", nrow(migration_nights) * map_n_random)
+# Raw per-point ALAN values (every interpolated point, every replicate) —
+# kept un-averaged so the full observed vs. available distributions can be
+# compared directly instead of collapsing each track/night to one number.
+real_points_l   <- vector("list", nrow(migration_nights))
+random_points_l <- vector("list", nrow(migration_nights) * n_random)
+r_i   <- 1L
+rp_i  <- 1L
+rpt_i <- 1L
+
+pb <- utils::txtProgressBar(min = 0, max = nrow(migration_nights), style = 3)
+for (i in seq_len(nrow(migration_nights))) {
+  seg <- migration_nights[i, ]
+  fixes <- ml_df |>
+    filter(individual_local_identifier == seg$individual_local_identifier,
+           as.Date(timestamp - hours(12)) == seg$night) |>
+    arrange(timestamp)
+
+  path_km_real <- sum(geosphere::distGeo(
+    cbind(fixes$lon[-nrow(fixes)], fixes$lat[-nrow(fixes)]),
+    cbind(fixes$lon[-1],           fixes$lat[-1])
+  )) / 1000
+
+  interp_real <- interpolate_path(fixes$lon, fixes$lat, fixes$timestamp, step_m)
+  vals_real   <- extract_alan(interp_real$lon, interp_real$lat, interp_real$timestamp)
+
+  real_results[[i]] <- bind_cols(
+    seg |> select(individual_local_identifier, night, segment_id, nightly_disp_km, n_fixes),
+    summarise_alan(vals_real, path_km_real)
+  )
+
+  real_paths[[i]] <- interp_real |>
+    mutate(individual_local_identifier = seg$individual_local_identifier,
+          night = seg$night, segment_id = seg$segment_id)
+
+  real_points_l[[i]] <- tibble(
+    individual_local_identifier = seg$individual_local_identifier,
+    night = seg$night, segment_id = seg$segment_id,
+    used = 1L, replicate = NA_integer_, alan = vals_real
+  )
+
+  # ---- random-bearing rotated replicates ----
+  start_lon <- fixes$lon[1]; start_lat <- fixes$lat[1]
+  b0 <- geosphere::bearing(cbind(start_lon, start_lat), cbind(fixes$lon[-1], fixes$lat[-1]))
+  d0 <- geosphere::distGeo(cbind(start_lon, start_lat), cbind(fixes$lon[-1], fixes$lat[-1]))
+
+  for (r in seq_len(n_random)) {
+    ang     <- stats::runif(1, 0, 360)
+    rot_pts <- geosphere::destPoint(cbind(start_lon, start_lat), (b0 + ang) %% 360, d0)
+
+    rand_lon <- c(start_lon, rot_pts[, 1])
+    rand_lat <- c(start_lat, rot_pts[, 2])
+
+    interp_rand <- interpolate_path(rand_lon, rand_lat, fixes$timestamp, step_m)
+    vals_rand   <- extract_alan(interp_rand$lon, interp_rand$lat, interp_rand$timestamp)
+
+    random_results[[r_i]] <- bind_cols(
+      seg |> select(individual_local_identifier, night, segment_id, nightly_disp_km, n_fixes),
+      tibble(replicate = r),
+      summarise_alan(vals_rand, path_km_real)
+    )
+    r_i <- r_i + 1L
+
+    random_points_l[[rpt_i]] <- tibble(
+      individual_local_identifier = seg$individual_local_identifier,
+      night = seg$night, segment_id = seg$segment_id,
+      used = 0L, replicate = r, alan = vals_rand
+    )
+    rpt_i <- rpt_i + 1L
+
+    if (r <= map_n_random) {
+      random_paths[[rp_i]] <- interp_rand |>
+        mutate(individual_local_identifier = seg$individual_local_identifier,
+              night = seg$night, segment_id = seg$segment_id, replicate = r)
+      rp_i <- rp_i + 1L
+    }
+  }
+  utils::setTxtProgressBar(pb, i)
+}
+close(pb)
+
+real_summary   <- bind_rows(real_results)
+random_summary <- bind_rows(random_results)
+real_paths     <- bind_rows(real_paths)
+random_paths   <- bind_rows(random_paths)
+point_level    <- bind_rows(bind_rows(real_points_l), bind_rows(random_points_l)) |>
+  filter(!is.na(alan)) |>
+  mutate(used_f = factor(used, levels = c(0, 1), labels = c("random", "observed")))
+
+saveRDS(real_summary,   file.path(cache_dir, "alan_migration_real.rds"))
+saveRDS(random_summary, file.path(cache_dir, "alan_migration_random.rds"))
+saveRDS(real_paths,     file.path(cache_dir, "alan_migration_real_paths.rds"))
+saveRDS(random_paths,   file.path(cache_dir, "alan_migration_random_paths.rds"))
+saveRDS(point_level,    file.path(cache_dir, "alan_point_level.rds"))
+write_csv(point_level,  file.path(cache_dir, "alan_point_level.csv"))
+
+## ---- 6. Full-distribution comparison + model ------------------------------
+# Per-night/per-replicate averaging (mean-of-25-random-means per night) washes
+# out the patchy, zero-inflated, right-skewed shape of the light field before
+# it's ever compared. Instead pool every interpolated point from every real
+# track ("observed") and every random-bearing replicate ("random/available")
+# and compare the FULL sets directly.
+message("\nObserved points: ", sum(point_level$used == 1),
+        "  |  Random/available points: ", sum(point_level$used == 0),
+        "  (", n_random, " replicates x ", nrow(migration_nights), " nights)")
+
+# Model-free checks on the pooled, un-averaged distributions
+wt_full <- wilcox.test(alan ~ used, data = point_level)
+ks_full <- ks.test(point_level$alan[point_level$used == 1],
+                   point_level$alan[point_level$used == 0])
+message(sprintf("Mann-Whitney U (pooled points, observed vs random): W = %.0f, p = %.4g",
+               wt_full$statistic, wt_full$p.value))
+message(sprintf("Kolmogorov-Smirnov (distribution shape, observed vs random): D = %.4f, p = %.4g",
+               ks_full$statistic, ks_full$p.value))
+
+# Lognormal LMM on log1p(ALAN): VIIRS avg_rad is non-negative and strongly
+# right-skewed, but empirically has ~no exact zeros in this dataset (checked:
+# zero fraction == 0), so a Tweedie's zero-mass handling buys nothing here
+# while costing orders of magnitude more fit time. log1p linearises the skew;
+# the random intercept per migration-night segment absorbs the
+# pseudo-replication from points 250 m apart along the same track being far
+# from independent draws (points nest within segment_id, not within-model
+# assumed-independent rows).
+library(lme4)
+m_alan <- lmer(log1p(alan) ~ used_f + (1 | segment_id), data = point_level)
+print(summary(m_alan))
+
+fx <- fixef(m_alan)["used_fobserved"]
+ci <- confint(m_alan, parm = "used_fobserved", method = "Wald")
+z  <- summary(m_alan)$coefficients["used_fobserved", "t value"]
+p  <- 2 * pnorm(abs(z), lower.tail = FALSE)
+message(sprintf(
+  "\nLMM: observed tracks carry %.1f%% %s ALAN than random-bearing available tracks (95%% CI %.1f%% to %.1f%%; z = %.2f, p = %.3g)",
+  (exp(fx) - 1) * 100, if (fx >= 0) "more" else "less",
+  (exp(ci[1]) - 1) * 100, (exp(ci[2]) - 1) * 100, z, p
+))
+
+saveRDS(m_alan, file.path(cache_dir, "alan_lmm_model.rds"))
+
+## ---- 7. Plots --------------------------------------------------------------
+# Full pooled distributions (every point, no averaging) — the primary
+# observed-vs-random comparison plot.
+p_alan_dist <- ggplot(point_level, aes(log1p(alan), fill = used_f)) +
+  geom_density(alpha = 0.45, col = NA) +
+  geom_vline(xintercept = log1p(dark_threshold), linetype = "dashed", col = "grey30") +
+  scale_fill_manual(values = c(random = "grey60", observed = "#E69F00"),
+                    name = NULL, labels = c(random = "Random (available)", observed = "Observed")) +
+  labs(
+    title    = expression(italic("Acherontia atropos") ~ "— ALAN encountered: observed vs. random"),
+    subtitle = sprintf("%s pts observed, %s pts random (%d replicates x %d nights) | Mann-Whitney p = %.3g, KS p = %.3g",
+                       format(sum(point_level$used == 1), big.mark = ","),
+                       format(sum(point_level$used == 0), big.mark = ","),
+                       n_random, nrow(migration_nights), wt_full$p.value, ks_full$p.value),
+    x = "log1p(ALAN, nW/cm2/sr)", y = "Density"
+  ) +
+  theme_bw(base_size = 12)
+print(p_alan_dist)
+save_plot_retry(file.path(out_dir, "alan_distribution_full.pdf"), p_alan_dist, width = 8, height = 6)
+
+p_alan_hist <- ggplot(real_summary, aes(mean_alan)) +
+  geom_histogram(bins = 30, fill = "#4C72B0", col = "white", linewidth = 0.2) +
+  geom_vline(xintercept = dark_threshold, linetype = "dashed", col = "grey30") +
+  labs(
+    title = "Distribution of mean ALAN experienced per migration night",
+    x = "Mean ALAN (nW/cm2/sr)", y = "Migration-night segments"
+  ) +
+  theme_bw(base_size = 12)
+print(p_alan_hist)
+save_plot_retry(file.path(out_dir, "alan_night_histogram.pdf"), p_alan_hist, width = 7, height = 5)
+
+message("\nSaved: ", file.path(out_dir, "alan_distribution_full.pdf"))
+message("Saved: ", file.path(out_dir, "alan_night_histogram.pdf"))
+message("Cached: ", file.path(cache_dir, "alan_migration_real.rds"),
+        ", ", file.path(cache_dir, "alan_point_level.rds"))
+
+## ---- 8. Map summary: used vs. random segments over ALAN ------------------
+world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")
+
+# One representative background raster — the ALAN file nearest the modal
+# migration-night date (VIIRS composites move little month-to-month, so any
+# closely-dated file is representative for an overview map).
+bg_idx    <- nearest_alan_idx(as.Date(real_paths$timestamp))
+bg_file   <- alan_catalog$file[as.integer(names(sort(table(bg_idx), decreasing = TRUE))[1])]
+r_overview_full <- alan_rasters[[bg_file]]
+
+all_map_pts <- bind_rows(real_paths |> select(lon, lat),
+                         random_paths |> select(lon, lat))
+xlim_map <- range(all_map_pts$lon, na.rm = TRUE) + c(-map_buffer_deg, map_buffer_deg)
+ylim_map <- range(all_map_pts$lat, na.rm = TRUE) + c(-map_buffer_deg, map_buffer_deg)
+
+r_overview <- terra::crop(r_overview_full,
+                          terra::ext(xlim_map[1], xlim_map[2], ylim_map[1], ylim_map[2]))
+r_overview_log <- terra::app(r_overview, function(x) log1p(x))
+names(r_overview_log) <- "log_alan"
+
+p_map_overview <- ggplot() +
+  tidyterra::geom_spatraster(data = r_overview_log) +
+  scale_fill_viridis_c(option = "inferno", name = "log1p(ALAN)\nnW/cm2/sr",
+                       na.value = NA) +
+  geom_sf(data = world, fill = NA, col = "grey60", linewidth = 0.3) +
+  geom_path(data = random_paths,
+           aes(lon, lat, group = paste(individual_local_identifier, night, replicate)),
+           col = "white", alpha = 0.3, linewidth = 0.3) +
+  geom_path(data = real_paths,
+           aes(lon, lat, col = individual_local_identifier,
+              group = paste(individual_local_identifier, night)),
+           linewidth = 0.9) +
+  geom_point(data = real_paths |> group_by(individual_local_identifier, night) |> slice(1),
+            aes(lon, lat), col = "#4DAF4A", size = 1.8) +
+  coord_sf(xlim = xlim_map, ylim = ylim_map, expand = FALSE) +
+  scale_color_viridis_d(name = "Individual", option = "turbo") +
+  labs(
+    title    = expression(italic("Acherontia atropos") ~ "— migration segments over ALAN"),
+    subtitle = sprintf("%d used (coloured) vs. %d random-bearing available segments (white, %d/night) | background: %s",
+                       nrow(real_summary), nrow(random_paths |> distinct(individual_local_identifier, night, replicate)),
+                       map_n_random, basename(bg_file)),
+    x = "Longitude", y = "Latitude"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.background  = element_rect(fill = "grey5", color = "grey5"),
+    panel.background = element_rect(fill = "grey5", color = NA),
+    panel.grid       = element_line(colour = "grey20"),
+    axis.text        = element_text(color = "grey70"),
+    axis.title       = element_text(color = "grey70"),
+    plot.title       = element_text(color = "white"),
+    plot.subtitle    = element_text(color = "grey70", size = 8),
+    legend.text      = element_text(color = "grey70"),
+    legend.title     = element_text(color = "grey70")
+  )
+print(p_map_overview)
+save_plot_retry(file.path(out_dir, "alan_map_overview.pdf"), p_map_overview, width = 10, height = 8)
+message("Saved: ", file.path(out_dir, "alan_map_overview.pdf"))
+
+## ---- 9. Per-night small multiples: used vs. random, tight crop -----------
+night_keys <- real_paths |> distinct(individual_local_identifier, night, segment_id)
+
+night_panels <- lapply(seq_len(nrow(night_keys)), function(i) {
+  nk        <- night_keys[i, ]
+  real_i    <- real_paths   |> semi_join(nk, by = c("individual_local_identifier", "night", "segment_id"))
+  random_i  <- random_paths |> semi_join(nk, by = c("individual_local_identifier", "night", "segment_id"))
+  pts_i     <- bind_rows(real_i |> select(lon, lat), random_i |> select(lon, lat))
+
+  xlim_i <- range(pts_i$lon, na.rm = TRUE) + c(-map_buffer_deg, map_buffer_deg)
+  ylim_i <- range(pts_i$lat, na.rm = TRUE) + c(-map_buffer_deg, map_buffer_deg)
+
+  idx_i <- nearest_alan_idx(nk$night)
+  r_i   <- terra::crop(alan_rasters[[alan_catalog$file[idx_i]]],
+                       terra::ext(xlim_i[1], xlim_i[2], ylim_i[1], ylim_i[2]))
+  r_i_log <- terra::app(r_i, function(x) log1p(x))
+  names(r_i_log) <- "log_alan"
+
+  ggplot() +
+    tidyterra::geom_spatraster(data = r_i_log) +
+    scale_fill_viridis_c(option = "inferno", guide = "none") +
+    geom_path(data = random_i, aes(lon, lat, group = replicate),
+             col = "white", alpha = 0.4, linewidth = 0.3) +
+    geom_path(data = real_i, aes(lon, lat), col = "#00BFFF", linewidth = 0.9) +
+    geom_point(data = real_i |> slice(1), aes(lon, lat), col = "#4DAF4A", size = 1.5) +
+    coord_sf(xlim = xlim_i, ylim = ylim_i, expand = FALSE) +
+    labs(title = sprintf("%s\n%s", nk$individual_local_identifier, format(nk$night)),
+        x = NULL, y = NULL) +
+    theme_minimal(base_size = 7) +
+    theme(
+      plot.background  = element_rect(fill = "grey5", color = "grey5"),
+      panel.background = element_rect(fill = "grey5", color = NA),
+      panel.grid       = element_blank(),
+      axis.text        = element_text(color = "grey60", size = 5),
+      plot.title       = element_text(color = "white", size = 7)
+    )
+})
+
+library(cowplot)
+p_map_grid <- cowplot::plot_grid(plotlist = night_panels, ncol = 4)
+print(p_map_grid)
+save_plot_retry(file.path(out_dir, "alan_map_per_night.pdf"), p_map_grid,
+      width = 16, height = ceiling(length(night_panels) / 4) * 4, limitsize = FALSE)
+message("Saved: ", file.path(out_dir, "alan_map_per_night.pdf"))

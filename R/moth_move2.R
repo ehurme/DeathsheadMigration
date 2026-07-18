@@ -1,9 +1,12 @@
+# .libPaths("C:/Program Files/R/R-4.6.1/library")
 library(tidyverse)
 library(move2)
 library(units)
 library(sf)
 library(lubridate)
 library(mclust)
+library(elevatr)
+library(tidyterra)
 
 source("../SigfoxTagPrep/R/import_nanofox_movebank.R")
 source("../SigfoxTagPrep/R/annotate_era5.R")
@@ -14,10 +17,10 @@ source("../SigfoxTagPrep/R/lagerveld_flight_profile.R")
 source("../SigfoxTagPrep/R/extract_elevation_segments.R")
 
 # ── 0. Load ───────────────────────────────────────────────────────────────────
-moths <- import_nanofox_movebank(study_id = 4588350807)
-m <- moths$full; ml <- moths$location; md <- moths$daily
-save(moths, m, ml, md,
-     file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260710.robj")
+# moths <- import_nanofox_movebank(study_id = 4588350807)
+# m <- moths$full; ml <- moths$location; md <- moths$daily
+# save(moths, m, ml, md,
+#      file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260710.robj")
 load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260710.robj")
 
 # Great-circle initial bearing, degrees CW from N
@@ -119,6 +122,40 @@ indiv_summary <- indiv_summary |>
       TRUE                                                       ~ "partial-mover"
     )
   )
+
+## ── GMM diagnostic plot: fitted components vs observed displacement ──────────
+log_disp   <- log1p(indiv_summary$max_net_disp_km)
+gmm_x      <- seq(min(log_disp), max(log_disp), length.out = 512)
+sigmasq    <- fit_gmm$parameters$variance$sigmasq
+sigmasq    <- rep_len(sigmasq, fit_gmm$G)   # single value when model shares variance across components
+
+gmm_dens <- lapply(seq_len(fit_gmm$G), function(k) {
+  data.frame(
+    log_disp  = gmm_x,
+    density   = fit_gmm$parameters$pro[k] *
+      dnorm(gmm_x, mean = fit_gmm$parameters$mean[k], sd = sqrt(sigmasq[k])),
+    component = factor(k, levels = seq_len(fit_gmm$G),
+                       labels = if (k == non_mover_comp) "non-mover" else paste0("mover ", k))
+  )
+}) |> bind_rows()
+
+p_gmm <- ggplot() +
+  geom_histogram(data = indiv_summary,
+                 aes(x = log1p(max_net_disp_km), y = after_stat(density)),
+                 bins = 30, fill = "grey80", col = "white") +
+  geom_line(data = gmm_dens, aes(log_disp, density, col = component), linewidth = 1) +
+  geom_vline(xintercept = log_threshold, linetype = "dashed", col = "black") +
+  annotate("text", x = log_threshold, y = Inf, label = sprintf("  %.1f km", disp_threshold_km),
+           hjust = 0, vjust = 1.5, size = 3.5) +
+  scale_color_viridis_d(name = "GMM component") +
+  labs(
+    title    = sprintf("GMM on log1p(net displacement): %d components (model %s)",
+                       fit_gmm$G, fit_gmm$modelName),
+    subtitle = "Dashed line = classification threshold (midpoint of non-mover / adjacent mover means)",
+    x = "log1p(max net displacement, km)", y = "Density"
+  ) +
+  theme_bw()
+print(p_gmm)
 
 # ── 4. Segment flight bouts vs rest from VeDBA ────────────────────────────────
 
@@ -387,36 +424,37 @@ ml_annotated |> summary()
 ml_df        <- sf::st_drop_geometry(ml)
 mig_nights_df <- bind_rows(res_2024$mig_nights, res_2025$mig_nights)
 
-dep_locs <- ml_df |>
-  mutate(.date = as.Date(timestamp)) |>
-  inner_join(mig_nights_df |> rename(.date = night),
-             by = c("individual_local_identifier", ".date")) |>
-  group_by(individual_local_identifier, .date) |>
-  slice_max(timestamp, n = 1, with_ties = FALSE) |>
-  ungroup() |>
-  select(individual_local_identifier, dep_date = .date, dep_lon = lon, dep_lat = lat)
+# Departure / arrival fixes: reuse md's daily solar-noon thinned fix ─────────
+# night N spans noon(N) → noon(N+1) (see `night = as.Date(timestamp - hours(12))`
+# upstream in individual_night). md (mt_thin_daily_solar_noon) already holds
+# one fix per individual per calendar day, chosen nearest solar noon — the
+# roost location right before/after that night's flight — so no need to
+# re-derive nearest-to-noon from ml. Picking the calendar day's last/first ml
+# fix instead would mis-split a single nocturnal flight that crosses local
+# midnight.
+md_noon <- md_df |>
+  select(individual_local_identifier, date, timestamp, lon, lat)
 
-arr_locs <- ml_df |>
-  mutate(.date = as.Date(timestamp)) |>
-  inner_join(
-    mig_nights_df |> transmute(individual_local_identifier, .date = night + 1L),
-    by = c("individual_local_identifier", ".date")
-  ) |>
-  group_by(individual_local_identifier, .date) |>
-  slice_min(timestamp, n = 1, with_ties = FALSE) |>
-  ungroup() |>
-  select(individual_local_identifier, arr_date = .date, arr_lon = lon, arr_lat = lat) |>
-  mutate(dep_date = arr_date - 1L)
+dep_locs <- mig_nights_df |>
+  left_join(md_noon, by = c("individual_local_identifier", "night" = "date")) |>
+  transmute(individual_local_identifier, dep_date = night,
+            dep_time = timestamp, dep_lon = lon, dep_lat = lat)
+
+arr_locs <- mig_nights_df |>
+  mutate(arr_date = night + 1L) |>
+  left_join(md_noon, by = c("individual_local_identifier", "arr_date" = "date")) |>
+  transmute(individual_local_identifier, dep_date = night, arr_date,
+            arr_time = timestamp, arr_lon = lon, arr_lat = lat)
 
 mig_events <- mig_nights_df |>
   left_join(dep_locs, by = c("individual_local_identifier", "night" = "dep_date")) |>
   left_join(arr_locs, by = c("individual_local_identifier", "night" = "dep_date"))
 
 all_stops <- bind_rows(
-  mig_events |> select(individual_local_identifier, date = night,    lon = dep_lon, lat = dep_lat),
-  mig_events |> select(individual_local_identifier, date = arr_date, lon = arr_lon, lat = arr_lat)
+  mig_events |> select(individual_local_identifier, date = night,    time = dep_time, lon = dep_lon, lat = dep_lat),
+  mig_events |> select(individual_local_identifier, date = arr_date, time = arr_time, lon = arr_lon, lat = arr_lat)
 ) |>
-  distinct(individual_local_identifier, date, lon, lat) |>
+  distinct(individual_local_identifier, date, time, lon, lat) |>
   arrange(individual_local_identifier, date) |>
   group_by(individual_local_identifier) |>
   mutate(stop_type = case_when(
@@ -473,7 +511,7 @@ p_cand_map <- ggplot() +
   geom_point(data = all_stops |> filter(stop_type == "final_arr"),
              aes(lon, lat), col = "#FF7F00", size = 4, shape = 17) +
   geom_label(data = all_stops |> filter(!is.na(lon)),
-             aes(lon, lat, label = format(date, "%m-%d")),
+             aes(lon, lat, label = format(time, "%m-%d %H:%M")),
              size = 2.5, alpha = 0.75, fill = "black", color = "white",
              label.size = 0, nudge_y = 0.4) +
   coord_sf(xlim = xlims_c, ylim = ylims_c, expand = FALSE) +
@@ -674,6 +712,65 @@ if (nrow(good_nights) > 0 && !is.null(ml_annotated) && nrow(ml_annotated) > 0) {
 
   message("mig_fixes rows: ", nrow(mig_fixes))
 
+  ## ── Heading distribution during migration flights (circular plot) ─────────
+  if (nrow(mig_fixes) > 0 && "bearing" %in% names(mig_fixes)) {
+    heading_df <- mig_fixes |> filter(!is.na(bearing))
+
+    if (nrow(heading_df) > 0) {
+      bin_width <- 10
+      p_heading_rose <- ggplot(heading_df, aes(x = bearing)) +
+        geom_histogram(breaks = seq(0, 360, by = bin_width),
+                       fill = "#4C72B0", col = "white", linewidth = 0.2) +
+        geom_vline(xintercept = c(SSW_MIN, SSW_MAX), linetype = "dashed",
+                   col = "grey30") +
+        coord_polar(start = 0) +
+        scale_x_continuous(limits = c(0, 360), breaks = seq(0, 315, by = 45),
+                           labels = c("N", "NE", "E", "SE", "S", "SW", "W", "NW")) +
+        labs(
+          title    = expression(italic("Acherontia atropos") ~ "— heading during migration flights"),
+          subtitle = sprintf("%d fixes across %d qualifying night(s)  |  dashed = SSW window",
+                             nrow(heading_df), nrow(good_nights)),
+          x = NULL, y = "Count"
+        ) +
+        theme_bw(base_size = 12) +
+        theme(axis.text.y = element_text(size = 7))
+      print(p_heading_rose)
+      ggsave(file.path(out_dir, "migration_heading_rose.pdf"),
+             p_heading_rose, width = 7, height = 7)
+      message(sprintf("Saved: %s", file.path(out_dir, "migration_heading_rose.pdf")))
+    }
+  }
+
+  ## ── Flight speed distribution during migration flights ────────────────────
+  if (nrow(mig_fixes) > 0 && "ground_speed" %in% names(mig_fixes)) {
+    speed_df <- mig_fixes |>
+      filter(!is.na(ground_speed), is.finite(ground_speed), ground_speed >= 0)
+
+    if (nrow(speed_df) > 0) {
+      med_speed <- median(speed_df$ground_speed, na.rm = TRUE)
+      # View clipped to the 99th percentile so rare GPS/Sigfox noise spikes
+      # don't compress the real distribution — no data is dropped, just the
+      # displayed range.
+      p99_speed <- quantile(speed_df$ground_speed, 0.99, na.rm = TRUE)
+
+      p_speed_hist <- ggplot(speed_df, aes(ground_speed)) +
+        geom_histogram(bins = 40, fill = "#DD8452", col = "white", linewidth = 0.2) +
+        geom_vline(xintercept = med_speed, linetype = "dashed", col = "grey30") +
+        coord_cartesian(xlim = c(0, p99_speed)) +
+        labs(
+          title    = expression(italic("Acherontia atropos") ~ "— flight speed during migration flights"),
+          subtitle = sprintf("%d fixes  |  median %.1f m/s  |  view clipped at 99th pct (%.1f m/s)",
+                             nrow(speed_df), med_speed, p99_speed),
+          x = "Ground speed (m/s)", y = "Count"
+        ) +
+        theme_bw(base_size = 12)
+      print(p_speed_hist)
+      ggsave(file.path(out_dir, "migration_speed_histogram.pdf"),
+             p_speed_hist, width = 7, height = 5)
+      message(sprintf("Saved: %s", file.path(out_dir, "migration_speed_histogram.pdf")))
+    }
+  }
+
   if (nrow(mig_fixes) > 0 && length(ws_lvl_cols) > 0) {
     null_mat <- as.matrix(mig_fixes[, ws_lvl_cols, drop = FALSE])
     message("null_mat range: ", paste(round(range(null_mat, na.rm = TRUE), 2), collapse = " – "))
@@ -775,15 +872,59 @@ world        <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf"
 extent_final <- terra::ext(0, 15, 40, 50)
 buffer_final <- 1
 
-# Tracks coloured by year
+# Elevation basemap (SRTM via AWS terrain tiles, z = 6 balances resolution vs
+# download size for this ~17x12 degree extent)
+elev_bbox <- sf::st_sf(geometry = sf::st_as_sfc(sf::st_bbox(
+  c(xmin = as.numeric(extent_final[1]) - buffer_final,
+    xmax = as.numeric(extent_final[2]) + buffer_final,
+    ymin = as.numeric(extent_final[3]) - buffer_final,
+    ymax = as.numeric(extent_final[4]) + buffer_final),
+  crs = 4326
+)))
+elev_rast <- elevatr::get_elev_raster(locations = elev_bbox, z = 6, clip = "bbox") |>
+  terra::rast()
+elev_rast[values(elev_rast) < 0] <- NA_real_  # mask below sea level  
+# Tracks coloured by individual, hue family per year (year = hue, individual = shade)
+year_hues <- c(`2024` = 220, `2025` = 30)   # blue family / orange family
+
+indiv_years <- ml |>
+  sf::st_drop_geometry() |>
+  tibble::as_tibble() |>
+  distinct(individual_local_identifier, tag_year) |>
+  arrange(tag_year, individual_local_identifier) |>
+  group_by(tag_year) |>
+  mutate(
+    colour = {
+      n_i   <- n()
+      l_seq <- if (n_i > 1) seq(30, 85, length.out = n_i) else 55
+      grDevices::hcl(h = year_hues[as.character(tag_year[1])], c = 80, l = l_seq[row_number()])
+    }
+  ) |>
+  ungroup()
+
+indiv_pal <- setNames(indiv_years$colour, indiv_years$individual_local_identifier)
+
+# Tracks coloured by year, over elevation raster
+# grass "grey" ramp is black -> white across `limits` (in raster units, i.e.
+# metres) — not a 0-1 fraction. Pushing the lower limit below the true min
+# elevation keeps the darkest cells from bottoming out at pure black.
+elev_vals  <- terra::values(elev_rast, na.rm = TRUE)
+elev_range <- range(elev_vals)
+elev_floor <- elev_range[1] - 0.3 * diff(elev_range)
+
 ggplot() +
-  geom_sf(data = world, col = "black", fill = "darkgrey") +
+  tidyterra::geom_spatraster(data = elev_rast) +
+  tidyterra::scale_fill_grass_c(name = "Elevation (m)", na.value = NA,
+                                 palette = "grey", limits = c(elev_floor, elev_range[2])) +
+  geom_sf(data = world, col = "black", fill = NA, linewidth = 0.3) +
   geom_path(data = ml, aes(lon, lat, group = individual_local_identifier),
             col = "black", linewidth = .3) +
-  geom_sf(data = ml, aes(col = factor(tag_year)), size = 2) +
+  geom_sf(data = ml, aes(col = individual_local_identifier), size = 2) +
   xlab("Longitude") + ylab("Latitude") +
-  scale_color_viridis_d(name = "Year", begin = 0.1, end = 1) +
-  guides(color = guide_legend(override.aes = list(size = 3))) +
+  scale_color_manual(name   = "Individual\n(hue = year, shade = individual)",
+                      values = indiv_pal,
+                      breaks = indiv_years$individual_local_identifier) +
+  guides(color = guide_legend(override.aes = list(size = 3), ncol = 2)) +
   coord_sf(
     xlim = c(extent_final[1] - buffer_final, extent_final[2] + buffer_final),
     ylim = c(extent_final[3] - buffer_final, extent_final[4] + buffer_final)
@@ -793,8 +934,11 @@ ggplot() +
     axis.text    = element_text(size = 10, colour = 1),
     legend.text  = element_text(size = 10, colour = 1),
     legend.title = element_text(size = 10, colour = 1),
-    legend.position = "bottom"
+    legend.position = "none"
   )
+# TODO add deployment locations
+# Maybe color the path line by year as well
+ggsave("../../../Dropbox/MPI/Moths/Plots/Moth_Migration_Tracks.pdf")
 
 # Net displacement histogram by movement class
 indiv_summary |>
@@ -823,3 +967,18 @@ ml$max_altitude_m |> summary(na.rm = TRUE)
 md$altitude_m |> summary(na.rm = TRUE)
 md$daily_alt_night_max_m |> summary()
 plot(md$daily_alt_night_max_m)
+
+# model migration night
+# can we detect an environmental predictors for migration nights? 
+# Use ERA5 data to see if there are any patterns in the weather that predict migration nights.
+# migration ~ daily_temperature + change_in_daily_temperature + min_pressure + avg_nightly_wind_support + avg_nightly_crosswind + best_wind_support + at_best_wind_pct + matched_pressure_mode
+
+
+# model migration distance
+# include days since tagged, since moths likely can't feed, so distance or energy levels may decrease with time
+# eg. distance ~ max_altitude_m + daily_alt_night_max_m + days_since_tagged + wind_support_flight_mean + crosswind_flight_mean + best_wind_support_mean + at_best_wind_pct + matched_pressure_mode
+
+# summarize navigation capacity of the moths 
+# - how similar are trajectories from one migration night to the next?
+# - calculate straightness index (SI) for each migration night, and compare SI across nights for the same individual
+
