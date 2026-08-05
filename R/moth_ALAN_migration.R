@@ -108,7 +108,7 @@ migration_nights <- ml_df |>
     nightly_disp_km = disp_end_km - disp_start_km,
     .groups = "drop"
   ) |>
-  filter(nightly_disp_km >= min_displacement_km, n_fixes >= 2) |>
+  dplyr::filter(nightly_disp_km >= min_displacement_km, n_fixes >= 2) |>
   mutate(segment_id = row_number())
 
 message(nrow(migration_nights), " migration-night segment(s) across ",
@@ -180,7 +180,7 @@ pb <- utils::txtProgressBar(min = 0, max = nrow(migration_nights), style = 3)
 for (i in seq_len(nrow(migration_nights))) {
   seg <- migration_nights[i, ]
   fixes <- ml_df |>
-    filter(individual_local_identifier == seg$individual_local_identifier,
+    dplyr::filter(individual_local_identifier == seg$individual_local_identifier,
            as.Date(timestamp - hours(12)) == seg$night) |>
     arrange(timestamp)
 
@@ -193,7 +193,7 @@ for (i in seq_len(nrow(migration_nights))) {
   vals_real   <- extract_alan(interp_real$lon, interp_real$lat, interp_real$timestamp)
 
   real_results[[i]] <- bind_cols(
-    seg |> select(individual_local_identifier, night, segment_id, nightly_disp_km, n_fixes),
+    seg |> dplyr::select(individual_local_identifier, night, segment_id, nightly_disp_km, n_fixes),
     summarise_alan(vals_real, path_km_real)
   )
 
@@ -223,7 +223,7 @@ for (i in seq_len(nrow(migration_nights))) {
     vals_rand   <- extract_alan(interp_rand$lon, interp_rand$lat, interp_rand$timestamp)
 
     random_results[[r_i]] <- bind_cols(
-      seg |> select(individual_local_identifier, night, segment_id, nightly_disp_km, n_fixes),
+      seg |> dplyr::select(individual_local_identifier, night, segment_id, nightly_disp_km, n_fixes),
       tibble(replicate = r),
       summarise_alan(vals_rand, path_km_real)
     )
@@ -252,7 +252,7 @@ random_summary <- bind_rows(random_results)
 real_paths     <- bind_rows(real_paths)
 random_paths   <- bind_rows(random_paths)
 point_level    <- bind_rows(bind_rows(real_points_l), bind_rows(random_points_l)) |>
-  filter(!is.na(alan)) |>
+  dplyr::filter(!is.na(alan)) |>
   mutate(used_f = factor(used, levels = c(0, 1), labels = c("random", "observed")))
 
 saveRDS(real_summary,   file.path(cache_dir, "alan_migration_real.rds"))
@@ -351,8 +351,8 @@ bg_idx    <- nearest_alan_idx(as.Date(real_paths$timestamp))
 bg_file   <- alan_catalog$file[as.integer(names(sort(table(bg_idx), decreasing = TRUE))[1])]
 r_overview_full <- alan_rasters[[bg_file]]
 
-all_map_pts <- bind_rows(real_paths |> select(lon, lat),
-                         random_paths |> select(lon, lat))
+all_map_pts <- bind_rows(real_paths |> dplyr::select(lon, lat),
+                         random_paths |> dplyr::select(lon, lat))
 xlim_map <- range(all_map_pts$lon, na.rm = TRUE) + c(-map_buffer_deg, map_buffer_deg)
 ylim_map <- range(all_map_pts$lat, na.rm = TRUE) + c(-map_buffer_deg, map_buffer_deg)
 
@@ -407,7 +407,7 @@ night_panels <- lapply(seq_len(nrow(night_keys)), function(i) {
   nk        <- night_keys[i, ]
   real_i    <- real_paths   |> semi_join(nk, by = c("individual_local_identifier", "night", "segment_id"))
   random_i  <- random_paths |> semi_join(nk, by = c("individual_local_identifier", "night", "segment_id"))
-  pts_i     <- bind_rows(real_i |> select(lon, lat), random_i |> select(lon, lat))
+  pts_i     <- bind_rows(real_i |> dplyr::select(lon, lat), random_i |> dplyr::select(lon, lat))
 
   xlim_i <- range(pts_i$lon, na.rm = TRUE) + c(-map_buffer_deg, map_buffer_deg)
   ylim_i <- range(pts_i$lat, na.rm = TRUE) + c(-map_buffer_deg, map_buffer_deg)
@@ -486,7 +486,7 @@ message("Saved: ", file.path(out_dir, "alan_map_per_night.pdf"))
 # before reusing the existing lon/lat extract_alan()/interpolate_path().
 issf_fixes <- ml_df |>
   mutate(night = as.Date(timestamp - hours(12))) |>
-  inner_join(migration_nights |> select(individual_local_identifier, night, segment_id),
+  inner_join(migration_nights |> dplyr::select(individual_local_identifier, night, segment_id),
              by = c("individual_local_identifier", "night")) |>
   arrange(individual_local_identifier, night, timestamp) |>
   mutate(burst_ = paste(individual_local_identifier, night))
@@ -500,7 +500,7 @@ trk_issf  <- amt::transform_coords(trk_wgs84, crs_to = issf_crs)
 # segment_id/night through onto each step.
 steps_real <- trk_issf |>
   amt::steps_by_burst(keep_cols = "start") |>
-  filter(!is.na(ta_), !is.na(sl_), sl_ > 0)
+  dplyr::filter(!is.na(ta_), !is.na(sl_), sl_ > 0)
 
 message("\niSSF: ", nrow(steps_real), " real steps across ",
         length(unique(steps_real$burst_)), " migration-night burst(s)")
@@ -591,12 +591,12 @@ alan_rasters_log_proj <- setNames(
 
 burst_meta <- steps_real |>
   distinct(individual_local_identifier, burst_, segment_id) |>
-  left_join(migration_nights |> select(individual_local_identifier, segment_id, night, n_fixes),
+  left_join(migration_nights |> dplyr::select(individual_local_identifier, segment_id, night, n_fixes),
             by = c("individual_local_identifier", "segment_id"))
 
 build_kernel <- function(burst_id, model) {
-  seg_steps <- steps_real |> filter(burst_ == burst_id) |> arrange(t1_)
-  meta      <- burst_meta |> filter(burst_ == burst_id)
+  seg_steps <- steps_real |> dplyr::filter(burst_ == burst_id) |> arrange(t1_)
+  meta      <- burst_meta |> dplyr::filter(burst_ == burst_id)
   map_file  <- alan_catalog$file[nearest_alan_idx(meta$night[1])]
 
   # Seed the simulation from the burst's own first real step, so it departs
@@ -647,9 +647,9 @@ issf_sim_points <- bind_rows(
   simulate_variant(m_issf_fit, "simulated_issf_fitted"),
   simulate_variant(m_issf_emp, "simulated_issf_empirical")
 ) |>
-  left_join(burst_meta |> select(burst_, individual_local_identifier, night, segment_id),
+  left_join(burst_meta |> dplyr::select(burst_, individual_local_identifier, night, segment_id),
             by = "burst_") |>
-  filter(!is.na(alan))
+  dplyr::filter(!is.na(alan))
 
 saveRDS(issf_sim_points, file.path(cache_dir, "issf_sim_points.rds"))
 write_csv(issf_sim_points, file.path(cache_dir, "issf_sim_points.csv"))
@@ -671,7 +671,7 @@ print(table(point_level_full$category))
 pairwise_alan_tests <- function(df, ref = "observed") {
   alts <- setdiff(levels(df$category), ref)
   purrr::map_dfr(alts, function(alt) {
-    sub <- df |> filter(category %in% c(ref, alt)) |> mutate(category = droplevels(category))
+    sub <- df |> dplyr::filter(category %in% c(ref, alt)) |> mutate(category = droplevels(category))
     wt  <- wilcox.test(alan ~ category, data = sub)
     ks  <- ks.test(sub$alan[sub$category == ref], sub$alan[sub$category == alt])
     tibble(comparison = paste(ref, "vs", alt),
@@ -720,18 +720,18 @@ message("Saved: ", file.path(out_dir, "alan_distribution_full_issf.pdf"))
 # variants (map_n_random per burst, same visual-clutter control as the
 # random-bearing map in section 8), over the same representative ALAN
 # raster/basemap already built there (r_overview_log, world, xlim_map/ylim_map).
-issf_map_paths <- issf_sim_points |> filter(replicate <= map_n_random)
+issf_map_paths <- issf_sim_points |> dplyr::filter(replicate <= map_n_random)
 
 p_map_issf <- ggplot() +
   tidyterra::geom_spatraster(data = r_overview_log) +
   scale_fill_viridis_c(option = "inferno", name = "log1p(ALAN)\nnW/cm2/sr", na.value = NA) +
   geom_sf(data = world, fill = NA, col = "grey60", linewidth = 0.3) +
   geom_path(
-    data = issf_map_paths |> filter(variant == "simulated_issf_empirical"),
+    data = issf_map_paths |> dplyr::filter(variant == "simulated_issf_empirical"),
     aes(lon, lat, group = paste(burst_, replicate)), col = "#56B4E9", alpha = 0.35, linewidth = 0.3
   ) +
   geom_path(
-    data = issf_map_paths |> filter(variant == "simulated_issf_fitted"),
+    data = issf_map_paths |> dplyr::filter(variant == "simulated_issf_fitted"),
     aes(lon, lat, group = paste(burst_, replicate)), col = "#009E73", alpha = 0.35, linewidth = 0.3
   ) +
   geom_path(

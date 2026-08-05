@@ -66,6 +66,16 @@ ml$ground_speed |> hist(breaks = 1000)
 m_df  <- m  |> sf::st_drop_geometry() |> mutate(tag_year = year(deploy_on_timestamp))
 md_df <- md |> sf::st_drop_geometry() |> mutate(tag_year = year(deploy_on_timestamp))
 
+?movee2::mt_track_lines
+mlines <- ml |> 
+  move2::mt_track_lines(
+    id = first(individual_local_identifier))
+
+viridisLite::
+mapview::mapview(mlines, zcol = "id", 
+color = viridisLite::turbo(n = 36))+
+  mapview::mapview(ml) #, zcol = "individual_local_identifier")
+?mapview
 # ── 2. Active window per individual ───────────────────────────────────────────
 # Transmitter cessation is a censoring event, not evidence of motivational end
 active_window <- ml |>
