@@ -7,6 +7,7 @@ library(lubridate)
 library(mclust)
 library(elevatr)
 library(tidyterra)
+library(viridisLite)
 
 source("../SigfoxTagPrep/R/import_nanofox_movebank.R")
 source("../SigfoxTagPrep/R/annotate_era5.R")
@@ -66,16 +67,14 @@ ml$ground_speed |> hist(breaks = 1000)
 m_df  <- m  |> sf::st_drop_geometry() |> mutate(tag_year = year(deploy_on_timestamp))
 md_df <- md |> sf::st_drop_geometry() |> mutate(tag_year = year(deploy_on_timestamp))
 
-?movee2::mt_track_lines
 mlines <- ml |> 
   move2::mt_track_lines(
     id = first(individual_local_identifier))
 
-viridisLite::
 mapview::mapview(mlines, zcol = "id", 
 color = viridisLite::turbo(n = 36))+
   mapview::mapview(ml) #, zcol = "individual_local_identifier")
-?mapview
+
 # ── 2. Active window per individual ───────────────────────────────────────────
 # Transmitter cessation is a censoring event, not evidence of motivational end
 active_window <- ml |>
@@ -107,7 +106,7 @@ indiv_summary <- ml |>
             by = "individual_local_identifier")
 
 # GMM on log1p(displacement) — BIC selects the number of components
-fit_gmm        <- mclust::Mclust(data = log1p(indiv_summary$max_net_disp_km), G = 2:5, verbose = FALSE)
+fit_gmm        <- mclust::Mclust(data = indiv_summary$max_net_disp_km, G = 2:5, verbose = FALSE)
 summary(fit_gmm)
 
 non_mover_comp <- which.min(fit_gmm$parameters$mean)
@@ -116,8 +115,7 @@ mover_comps    <- setdiff(seq_len(fit_gmm$G), non_mover_comp)
 mover_adj_comp <- mover_comps[which.min(fit_gmm$parameters$mean[mover_comps])]
 
 # Midpoint of adjacent component means as the displacement threshold (log scale)
-log_threshold     <- mean(fit_gmm$parameters$mean[c(non_mover_comp, mover_adj_comp)])
-disp_threshold_km <- expm1(log_threshold)
+disp_threshold_km     <- mean(fit_gmm$parameters$mean[c(non_mover_comp, mover_adj_comp)])
 message(sprintf("GMM displacement threshold: %.1f km  (%d components, model: %s)",
                 disp_threshold_km, fit_gmm$G, fit_gmm$modelName))
 
@@ -134,14 +132,13 @@ indiv_summary <- indiv_summary |>
   )
 
 ## ── GMM diagnostic plot: fitted components vs observed displacement ──────────
-log_disp   <- log1p(indiv_summary$max_net_disp_km)
-gmm_x      <- seq(min(log_disp), max(log_disp), length.out = 512)
+disp       <- indiv_summary$max_net_disp_km
+gmm_x      <- seq(min(disp), max(disp), length.out = 512)
 sigmasq    <- fit_gmm$parameters$variance$sigmasq
 sigmasq    <- rep_len(sigmasq, fit_gmm$G)   # single value when model shares variance across components
 
 gmm_dens <- lapply(seq_len(fit_gmm$G), function(k) {
-  data.frame(
-    log_disp  = gmm_x,
+  data.frame(disp  = gmm_x,
     density   = fit_gmm$parameters$pro[k] *
       dnorm(gmm_x, mean = fit_gmm$parameters$mean[k], sd = sqrt(sigmasq[k])),
     component = factor(k, levels = seq_len(fit_gmm$G),
@@ -153,9 +150,10 @@ p_gmm <- ggplot() +
   geom_histogram(data = indiv_summary,
                  aes(x = log1p(max_net_disp_km), y = after_stat(density)),
                  bins = 30, fill = "grey80", col = "white") +
-  geom_line(data = gmm_dens, aes(log_disp, density, col = component), linewidth = 1) +
-  geom_vline(xintercept = log_threshold, linetype = "dashed", col = "black") +
-  annotate("text", x = log_threshold, y = Inf, label = sprintf("  %.1f km", disp_threshold_km),
+  geom_line(data = gmm_dens, aes(
+  disp, density, col = component), linewidth = 1) +
+  geom_vline(xintercept = threshold, linetype = "dashed", col = "black") +
+  annotate("text", x = threshold, y = Inf, label = sprintf("  %.1f km", disp_threshold_km),
            hjust = 0, vjust = 1.5, size = 3.5) +
   scale_color_viridis_d(name = "GMM component") +
   labs(
