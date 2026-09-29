@@ -18,11 +18,11 @@ source("../SigfoxTagPrep/R/lagerveld_flight_profile.R")
 source("../SigfoxTagPrep/R/extract_elevation_segments.R")
 
 # ── 0. Load ───────────────────────────────────────────────────────────────────
-# moths <- import_nanofox_movebank(study_id = 4588350807)
-# m <- moths$full; ml <- moths$location; md <- moths$daily
-# save(moths, m, ml, md,
-#      file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260710.robj")
-load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260710.robj")
+moths <- import_nanofox_movebank(study_id = 4588350807)
+m <- moths$full; ml <- moths$location; md <- moths$daily
+save(moths, m, ml, md,
+     file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260828.robj")
+load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260828.robj")
 
 # Great-circle initial bearing, degrees CW from N
 bearing_gc <- function(lon1, lat1, lon2, lat2) {
@@ -75,6 +75,28 @@ mapview::mapview(mlines, zcol = "id",
 color = viridisLite::turbo(n = 36))+
   mapview::mapview(ml) #, zcol = "individual_local_identifier")
 
+
+# ---- Individual scan-track plots ----
+source("../SigfoxTagPrep/R/scantrack.R")
+m$tag_fell_off |> table()
+ml$tag_fell_off |> table()
+md$tag_fell_off |> table()
+
+# All individuals — 
+res_serial <- scan_tracks(
+  bats_full = m,
+  bats_loc = ml,
+  bats_daily = md,
+  # tags = test_tag,
+  parallel = TRUE,
+  workers = 4,
+  overwrite = TRUE,
+  out_dir = "../../../Dropbox/MPI/Moths/Plots/ScanTrack/",
+  elev_z = 5
+)
+# filter out tag fell off
+
+
 # ── 2. Active window per individual ───────────────────────────────────────────
 # Transmitter cessation is a censoring event, not evidence of motivational end
 active_window <- ml |>
@@ -87,7 +109,23 @@ active_window <- ml |>
                                        units = "days")),
     .groups = "drop"
   )
+active_window24 <- m |>
+  sf::st_drop_geometry() |>
+  group_by(individual_local_identifier) |>
+  # tag_fell_off already encodes activity via tinyfox_vedba_rate_threshold = 2440
+  # (see .detect_tag_fell_off_loc() in import_nanofox_movebank.R) — an extra ad
+  # hoc VeDBA cutoff here would double-filter on a different, undocumented value
+  filter(tag_fell_off == FALSE) |>
+  summarise(
+    active_start = first(deploy_on_timestamp),
+    active_end   = max(timestamp),
+    active_days  = as.numeric(difftime(max(timestamp), first(deploy_on_timestamp),
+                                       units = "days")),
+    .groups = "drop"
+  )
+plot(m$tag_fell_off, m$tinyfox_vedba_rate)
 
+  
 # ── 3. Classify individuals via GMM on net displacement ───────────────────────
 SSW_MIN <- 157.5   # SSE  }
 SSW_MAX <- 247.5   # WSW  } broadly SSW window
@@ -152,8 +190,8 @@ p_gmm <- ggplot() +
                  bins = 30, fill = "grey80", col = "white") +
   geom_line(data = gmm_dens, aes(
   disp, density, col = component), linewidth = 1) +
-  geom_vline(xintercept = threshold, linetype = "dashed", col = "black") +
-  annotate("text", x = threshold, y = Inf, label = sprintf("  %.1f km", disp_threshold_km),
+  geom_vline(xintercept = disp_threshold_km, linetype = "dashed", col = "black") +
+  annotate("text", x = disp_threshold_km, y = Inf, label = sprintf("  %.1f km", disp_threshold_km),
            hjust = 0, vjust = 1.5, size = 3.5) +
   scale_color_viridis_d(name = "GMM component") +
   labs(
@@ -166,42 +204,58 @@ p_gmm <- ggplot() +
 print(p_gmm)
 
 # ── 4. Segment flight bouts vs rest from VeDBA ────────────────────────────────
+# Normalize both tag types to mean VEDBA per one-second accelerometer burst
+# before thresholding or comparing activity. See the VEDBA calculation guide in
+# SigfoxTagPrep/claude/vedba_calculation_guide.md for column definitions.
+NANOFOX_BURSTS_PER_WINDOW <- 18L   # one 36-min window = 18 two-minute bursts
+NANOFOX_WINDOWS_PER_MSG   <- 5L    # vedba1:vedba5 in each full message
+NANOFOX_BURSTS_PER_MSG    <- NANOFOX_BURSTS_PER_WINDOW * NANOFOX_WINDOWS_PER_MSG  # 90
 
-## 4a. 2025 — per-transmission-window VeDBA; single study-wide threshold
+## 4a. 2025 — Nanofox per-message VEDBA normalised to per-burst (per sample)
+# import_nanofox_movebank() auto-corrects Nanofox Movebank exports from
+# per-sample scaling (÷504) to per-burst scaling (÷18). vedba_sum here is the
+# rolling 3-hour sum of five 36-min windows, so divide by 5 × 18 = 90 bursts to
+# obtain mean VEDBA per one-second burst.
 m_2025 <- m_df |>
   filter(tag_year == 2025) |>
-  mutate(vedba_window = coalesce(vedba, vedba_sum))
+  mutate(
+    vedba_window     = coalesce(vedba, vedba_sum),
+    vedba_per_sample = vedba_window / NANOFOX_BURSTS_PER_MSG
+  )
 
 vedba_thresh_2025 <- m_2025 |>
-  filter(vedba_window > 0, !is.na(vedba_window)) |>
-  summarise(th = median(vedba_window)) |>
+  filter(vedba_per_sample > 0, !is.na(vedba_per_sample)) |>
+  summarise(th = median(vedba_per_sample)) |>
   pull(th)
 
 m_2025 <- m_2025 |>
-  mutate(flight_bout = !is.na(vedba_window) & vedba_window >= vedba_thresh_2025)
+  mutate(flight_bout = !is.na(vedba_per_sample) & vedba_per_sample >= vedba_thresh_2025)
 
-## 4b. 2024 — daily summaries; normalise by actual gap because missed messages
-## cause daily_total_vedba_24h to accumulate beyond one day
+## 4b. 2024 — TinyfoxBatt daily VEDBA normalised to per sample
+# daily_total_vedba_24h is the 24-hour sum of the four transmitted intervals.
+# daily_total_vedba_24h_n is the number of one-second bursts in that day.
+# Divide the daily total by the burst count to obtain mean VEDBA per burst;
+# do not rescale by days_since_last because the daily variables are already
+# aggregated to a 24-hour window.
 md_2024 <- md_df |>
   filter(tag_year == 2024) |>
   group_by(individual_local_identifier) |>
   arrange(timestamp) |>
   mutate(
     days_since_last = as.numeric(difftime(timestamp, lag(timestamp), units = "days")),
-    vedba_per_day   = daily_total_vedba_24h / pmax(days_since_last, 1),
+    vedba_per_sample = daily_total_vedba_24h / pmax(daily_total_vedba_24h_n, 1),
     act_pct_per_day = tinyfox_activity_percent_last_24h / pmax(days_since_last, 1)
   ) |>
   ungroup()
-# md_2024$vedba_per_day |> plot()
+# md_2024$vedba_per_sample |> plot()
 
 vedba_thresh_2024 <- md_2024 |>
-  filter(vedba_per_day > 0, !is.na(vedba_per_day)) |>
-  summarise(th = median(vedba_per_day)) |>
+  filter(vedba_per_sample > 0, !is.na(vedba_per_sample)) |>
+  summarise(th = median(vedba_per_sample)) |>
   pull(th)
 
-
 md_2024 <- md_2024 |>
-  mutate(flight_bout = !is.na(vedba_per_day) & vedba_per_day >= vedba_thresh_2024)
+  mutate(flight_bout = !is.na(vedba_per_sample) & vedba_per_sample >= vedba_thresh_2024)
 
 # ── 5. Individual-night modelling unit ────────────────────────────────────────
 # Night N = noon day N → noon day N+1; 12-h offset keeps nocturnal bouts intact
@@ -230,17 +284,24 @@ m_night <- m_df |>
                        na.rm = TRUE),
     pressure_min = min(coalesce(tinyfox_pressure_min_last_24h, barometric_pressure),
                        na.rm = TRUE),
-    # 2025: sum of per-window values; 2024: cumulative column — use md_2024 instead
-    vedba_effort = sum(coalesce(vedba_sum, vedba), na.rm = TRUE),
+    # 2025 (Nanofox): mean VEDBA per one-second burst. After import correction
+    # vedba_sum is a per-burst sum over 5 × 18 = 90 bursts.
+    vedba_effort = mean(coalesce(vedba_sum, vedba) / NANOFOX_BURSTS_PER_MSG, na.rm = TRUE),
     .groups = "drop"
   )
+
+# vedba_effort is now mean VEDBA per one-second burst for both years
+ggplot(m_night, aes(factor(year(night)), vedba_effort))+geom_violin()
+
+
 
 # Supplement 2024 effort from the normalised daily table
 md_night_2024 <- md_2024 |>
   mutate(night = as.Date(timestamp - lubridate::hours(12))) |>
   group_by(individual_local_identifier, night) |>
   summarise(
-    vedba_effort_2024 = sum(daily_total_vedba_24h, na.rm = TRUE),
+    # 2024 (TinyfoxBatt): mean VEDBA per one-second burst.
+    vedba_effort_2024 = mean(vedba_per_sample, na.rm = TRUE),
     .groups = "drop"
   )
 
@@ -258,14 +319,13 @@ individual_night <- ml_night |>
 
 # TODO scan track
 # library(move2)
-# mt_track_id_column(moths)
-# moths <- mt_as_track_attribute(moths, "deployment_id", .keep = TRUE)
-# source("../SigfoxTagPrep/R/scantrack.R")
-# scan_tracks(bats_full = moths, 
-#   bats_daily = md,
-#   bats_loc = ml, 
-#   out_dir = "../../../Dropbox/MPI/Moths/Plots/ScanTrack/")
-
+# moths <- mt_as_track_attribute(m, "deployment_id", .keep = TRUE)
+source("../SigfoxTagPrep/R/scantrack.R")
+scan_tracks(bats_full = m, 
+  bats_daily = md,
+  bats_loc = ml, 
+  out_dir = "../../../Dropbox/MPI/Moths/Plots/ScanTrack/")
+# 9EB5BA - missing vedba
 
 # ── 6. ERA5 weather annotation ────────────────────────────────────────────────
 era5_dir <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
