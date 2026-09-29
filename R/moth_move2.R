@@ -248,15 +248,19 @@ individual_night <- ml_night |>
   ) |>
   select(-vedba_effort_2024)
 
-# TODO scan track
-# library(move2)
-# mt_track_id_column(moths)
-# moths <- mt_as_track_attribute(moths, "deployment_id", .keep = TRUE)
-# source("../SigfoxTagPrep/R/scantrack.R")
-# scan_tracks(bats_full = moths, 
-#   bats_daily = md,
-#   bats_loc = ml, 
-#   out_dir = "../../../Dropbox/MPI/Moths/Plots/ScanTrack/")
+# scan track
+# This study has no Movebank deployment_id (single deployment per individual,
+# no redeploys) — scan_tracks() only uses it as a grouping/filename key, so
+# individual_local_identifier is a safe stand-in.
+moths$deployment_id <- as.character(moths$individual_local_identifier)
+ml$deployment_id    <- as.character(ml$individual_local_identifier)
+md$deployment_id    <- as.character(md$individual_local_identifier)
+
+source("../SigfoxTagPrep/R/scantrack.R")
+scan_tracks(bats_full = moths,
+  bats_daily = md,
+  bats_loc = ml,
+  out_dir = "../../../Dropbox/MPI/Moths/Plots/ScanTrack/")
 
 
 # ── 6. ERA5 weather annotation ────────────────────────────────────────────────
@@ -969,7 +973,7 @@ md$daily_alt_night_max_m |> summary()
 plot(md$daily_alt_night_max_m)
 
 # model migration night
-# can we detect an environmental predictors for migration nights? 
+# can we detect an environmental predictors for migration nights?
 # Use ERA5 data to see if there are any patterns in the weather that predict migration nights.
 # migration ~ daily_temperature + change_in_daily_temperature + min_pressure + avg_nightly_wind_support + avg_nightly_crosswind + best_wind_support + at_best_wind_pct + matched_pressure_mode
 
@@ -978,7 +982,105 @@ plot(md$daily_alt_night_max_m)
 # include days since tagged, since moths likely can't feed, so distance or energy levels may decrease with time
 # eg. distance ~ max_altitude_m + daily_alt_night_max_m + days_since_tagged + wind_support_flight_mean + crosswind_flight_mean + best_wind_support_mean + at_best_wind_pct + matched_pressure_mode
 
-# summarize navigation capacity of the moths 
+# ── 7. Cloud cover, wind-following, and visual-cue navigation ─────────────────
+# Central question: are moths passively wind-borne, or do they use visual cues
+# (moon/stars, obscured by cloud) to hold a course and to select flight
+# altitude? tcc (ERA5 total cloud cover, 0-1) is the proxy for visual-cue
+# availability; era5_tcc lives on ml_annotated (per-fix), so it's aggregated to
+# one nightly mean per (individual, night) here, alongside the directional
+# concentration (r) of that night's fix-to-fix bearings — r -> 1 means a tight,
+# consistent heading (consistent with steering via a stable external cue); r
+# -> 0 means bearings are scattered (consistent with passive wind drift or
+# heading correction with no compass).
+library(lme4)
+
+cloud_night <- ml_annotated |>
+  sf::st_drop_geometry() |>
+  mutate(night = as.Date(timestamp - hours(12))) |>
+  group_by(individual_local_identifier, night) |>
+  summarise(
+    tcc_night_mean = mean(era5_tcc, na.rm = TRUE),
+    n_bearing      = sum(!is.na(bearing)),
+    track_r        = if (sum(!is.na(bearing)) >= 3) {
+      theta <- bearing[!is.na(bearing)] * pi / 180
+      sqrt(mean(cos(theta))^2 + mean(sin(theta))^2)
+    } else NA_real_,
+    .groups = "drop"
+  ) |>
+  mutate(sky_class = case_when(
+    tcc_night_mean < 0.3 ~ "clear",
+    tcc_night_mean > 0.7 ~ "overcast",
+    TRUE                 ~ "mixed"
+  ))
+
+individual_night <- individual_night |>
+  left_join(cloud_night, by = c("individual_local_identifier", "night"))
+
+## A. Flight altitude vs cloud cover — do moths fly higher on clear nights
+## (consistent with a celestial altitude/compass cue) or does cloud cover make
+## no difference (consistent with altitude being set by wind profile alone)?
+alt_cloud <- individual_night |>
+  filter(!is.na(max_altitude_m), !is.na(tcc_night_mean), is.finite(max_altitude_m))
+
+fit_alt_cloud <- lmer(max_altitude_m ~ tcc_night_mean + (1 | individual_local_identifier),
+                      data = alt_cloud)
+summary(fit_alt_cloud)
+
+p_alt_cloud <- ggplot(alt_cloud |> filter(sky_class != "mixed"),
+                      aes(sky_class, max_altitude_m, fill = sky_class)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.5) +
+  scale_fill_manual(values = c(clear = "#FDB863", overcast = "#5E3C99"), guide = "none") +
+  labs(x = NULL, y = "Max altitude (m asl)",
+       title = "Flight altitude: clear vs overcast nights (tcc < 0.3 / > 0.7)") +
+  theme_bw()
+p_alt_cloud
+ggsave("../../../Dropbox/MPI/Moths/Plots/Moth_CloudCover_Altitude.pdf",
+       p_alt_cloud, width = 6, height = 5)
+
+## B. Wind-optimal altitude selection vs cloud cover — if visual cues aren't
+## available, do moths fall back on riding the best available wind layer more
+## often (higher at_best_wind_pct), i.e. lean more on wind support and less on
+## active navigation when overcast?
+wind_cloud <- individual_night |>
+  filter(!is.na(at_best_wind_pct), !is.na(tcc_night_mean))
+
+fit_wind_cloud <- lmer(at_best_wind_pct ~ tcc_night_mean + (1 | individual_local_identifier),
+                       data = wind_cloud)
+summary(fit_wind_cloud)
+
+p_wind_cloud <- ggplot(wind_cloud, aes(tcc_night_mean, at_best_wind_pct)) +
+  geom_point(aes(col = individual_local_identifier)) +
+  geom_smooth(method = "lm", col = "black") +
+  labs(x = "Nightly mean cloud cover (tcc)", y = "% time at best-wind altitude",
+       title = "Wind-optimal altitude selection vs cloud cover") +
+  theme_bw() + theme(legend.position = "none")
+p_wind_cloud
+ggsave("../../../Dropbox/MPI/Moths/Plots/Moth_CloudCover_WindSelection.pdf",
+       p_wind_cloud, width = 6, height = 5)
+
+# summarize navigation capacity of the moths
 # - how similar are trajectories from one migration night to the next?
 # - calculate straightness index (SI) for each migration night, and compare SI across nights for the same individual
+
+## C. Track straightness (directional concentration r) vs cloud cover — the
+## direct test of visual-cue-aided navigation: r should be higher on clear
+## nights if moths hold a steadier course using a celestial/visual compass,
+## and lower on overcast nights if course-holding degrades without it.
+straight_cloud <- individual_night |>
+  filter(!is.na(track_r), !is.na(tcc_night_mean))
+
+fit_straight_cloud <- lm(track_r ~ tcc_night_mean, data = straight_cloud)
+summary(fit_straight_cloud)
+
+p_straight_cloud <- ggplot(straight_cloud, aes(tcc_night_mean, track_r)) +
+  geom_point(aes(col = individual_local_identifier)) +
+  geom_smooth(method = "lm", col = "black") +
+  ylim(0, 1) +
+  labs(x = "Nightly mean cloud cover (tcc)", y = "Track directional concentration (r)",
+       title = "Directional precision vs cloud cover: visual-cue navigation test") +
+  theme_bw() + theme(legend.position = "none")
+p_straight_cloud
+ggsave("../../../Dropbox/MPI/Moths/Plots/Moth_CloudCover_Straightness.pdf",
+       p_straight_cloud, width = 6, height = 5)
 
