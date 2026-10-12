@@ -79,7 +79,15 @@ map_dir       <- file.path(dropbox_moths, "Plots/AllTracks")
 out_dir       <- file.path(dropbox_moths, "Plots/WindProfile_all/")
 for (d in c(map_dir, out_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
 
-era5_dir <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
+# MPI network share unreachable off-network. Local copy pulled via CDS API
+# instead (SigfoxTagPrep/python/download_era5.py + era5_config_moths_scoped.json
+# -> D:/ERA5_EnvData), scoped to Aug-Nov 2024-2026 and the same bbox as the
+# full network-share archive — same file layout annotate_era5() expects, full
+# 9-level pressure resolution (unlike the GEE fallback, which only has 500/850
+# hPa). Switch back to the UNC path below if the network share becomes
+# reachable again.
+# era5_dir <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
+era5_dir <- "D:/ERA5_EnvData"
 p_levels <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
 
 # Acherontia atropos: Vmp ~ 4.5 m/s (Dreyer et al. 2021), Vmr = Vmp × 3^(1/4)
@@ -405,8 +413,7 @@ message("Saved combined tracks -> ", rdata_file)
 ## ---- 5. ERA5 weather annotation ---------------------------------------------
 if (!dir.exists(era5_dir))
   stop("ERA5 directory not reachable: ", era5_dir,
-       "\n  Connect to the network share and re-run from section 5; sections 0-4 are saved in ",
-       rdata_file)
+       "\n  sections 0-4 are saved in ", rdata_file)
 
 annotate_year <- function(yr) {
   message("\n── ", yr, " ──")
