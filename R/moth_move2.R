@@ -32,6 +32,9 @@ bearing_gc <- function(lon1, lat1, lon2, lat2) {
          cos(phi1)*sin(phi2) - sin(phi1)*cos(phi2)*cos(dl)) / r) %% 360
 }
 
+safe_min <- function(x) if (all(is.na(x))) NA_real_ else min(x, na.rm = TRUE)
+safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+
 # ── 1. Promote track attributes; add event-level deploy timestamp ──────────────
 # individual_local_identifier lives in event data; copy to track data so
 # mt_track_data() exposes it for the deploy-on coordinate lookup below
@@ -53,12 +56,15 @@ deploy_coords <- track_info |>
 
 ml <- ml |>
   left_join(deploy_coords, by = "individual_local_identifier") |>
+  arrange(individual_local_identifier, timestamp) |>
+  group_by(individual_local_identifier) |>
   mutate(
     tag_year            = year(deploy_on_timestamp),
     bearing_from_deploy = bearing_gc(deploy_lon, deploy_lat, lon, lat),
-    bearing = bearing_gc(dplyr::lag(lon), dplyr::lag(lat), lon, lat), # orientation from previous location
-    ground_speed = (dist_prev)/dt_prev*1000 # speed from previous location  
-  )
+    bearing             = bearing_gc(dplyr::lag(lon), dplyr::lag(lat), lon, lat),
+    ground_speed        = dist_prev / dt_prev * 1000
+  ) |>
+  ungroup()
 
 ml$bearing |> hist()
 ml$dist_prev |> hist()
@@ -94,7 +100,25 @@ res_serial <- scan_tracks(
   out_dir = "../../../Dropbox/MPI/Moths/Plots/ScanTrack/",
   elev_z = 5
 )
-# filter out tag fell off
+# Filter out fixes flagged as tag_fell_off == TRUE before downstream analyses
+# (kept unfiltered above for diagnostic scan_tracks plots)
+if ("tag_fell_off" %in% names(ml)) {
+  n_drop_ml <- sum(ml$tag_fell_off %in% TRUE)
+  if (n_drop_ml > 0) {
+    message("Dropping ", n_drop_ml, " location fix(es) flagged tag_fell_off == TRUE")
+    ml <- ml |> filter(is.na(tag_fell_off) | !tag_fell_off)
+  }
+}
+if ("tag_fell_off" %in% names(m_df)) {
+  n_drop_m <- sum(m_df$tag_fell_off %in% TRUE)
+  if (n_drop_m > 0) {
+    message("Dropping ", n_drop_m, " full-sensor row(s) flagged tag_fell_off == TRUE")
+    m_df <- m_df |> filter(is.na(tag_fell_off) | !tag_fell_off)
+  }
+}
+if ("tag_fell_off" %in% names(md_df)) {
+  md_df <- md_df |> filter(is.na(tag_fell_off) | !tag_fell_off)
+}
 
 
 # ── 2. Active window per individual ───────────────────────────────────────────
@@ -136,14 +160,14 @@ indiv_summary <- ml |>
   summarise(
     max_net_disp_km = max(displacement, na.rm = TRUE),
     bearing_at_max  = bearing_from_deploy[which.max(displacement)],
-    max_altitude_m  = max(as.numeric(max_altitude_m), na.rm = TRUE),
+    max_altitude_m  = safe_max(as.numeric(max_altitude_m)),
     n_fixes         = n(),
     .groups = "drop"
   ) |>
   left_join(active_window |> select(individual_local_identifier, active_days),
             by = "individual_local_identifier")
 
-# GMM on log1p(displacement) — BIC selects the number of components
+# GMM on max net displacement (km) — BIC selects the number of components
 fit_gmm        <- mclust::Mclust(data = indiv_summary$max_net_disp_km, G = 2:5, verbose = FALSE)
 summary(fit_gmm)
 
@@ -152,7 +176,7 @@ mover_comps    <- setdiff(seq_len(fit_gmm$G), non_mover_comp)
 # Adjacent mover component (lowest mean among movers) sets the lower boundary
 mover_adj_comp <- mover_comps[which.min(fit_gmm$parameters$mean[mover_comps])]
 
-# Midpoint of adjacent component means as the displacement threshold (log scale)
+# Midpoint of adjacent component means as the displacement threshold (km)
 disp_threshold_km     <- mean(fit_gmm$parameters$mean[c(non_mover_comp, mover_adj_comp)])
 message(sprintf("GMM displacement threshold: %.1f km  (%d components, model: %s)",
                 disp_threshold_km, fit_gmm$G, fit_gmm$modelName))
@@ -186,7 +210,7 @@ gmm_dens <- lapply(seq_len(fit_gmm$G), function(k) {
 
 p_gmm <- ggplot() +
   geom_histogram(data = indiv_summary,
-                 aes(x = log1p(max_net_disp_km), y = after_stat(density)),
+                 aes(x = max_net_disp_km, y = after_stat(density)),
                  bins = 30, fill = "grey80", col = "white") +
   geom_line(data = gmm_dens, aes(
   disp, density, col = component), linewidth = 1) +
@@ -195,10 +219,10 @@ p_gmm <- ggplot() +
            hjust = 0, vjust = 1.5, size = 3.5) +
   scale_color_viridis_d(name = "GMM component") +
   labs(
-    title    = sprintf("GMM on log1p(net displacement): %d components (model %s)",
+    title    = sprintf("GMM on net displacement: %d components (model %s)",
                        fit_gmm$G, fit_gmm$modelName),
     subtitle = "Dashed line = classification threshold (midpoint of non-mover / adjacent mover means)",
-    x = "log1p(max net displacement, km)", y = "Density"
+    x = "Max net displacement from release (km)", y = "Density"
   ) +
   theme_bw()
 print(p_gmm)
@@ -211,22 +235,34 @@ NANOFOX_BURSTS_PER_WINDOW <- 18L   # one 36-min window = 18 two-minute bursts
 NANOFOX_WINDOWS_PER_MSG   <- 5L    # vedba1:vedba5 in each full message
 NANOFOX_BURSTS_PER_MSG    <- NANOFOX_BURSTS_PER_WINDOW * NANOFOX_WINDOWS_PER_MSG  # 90
 
-## 4a. 2025 — Nanofox per-message VEDBA normalised to per-burst (per sample)
+## 4a. 2025 — Nanofox VEDBA normalised to per-burst (per sample)
 # import_nanofox_movebank() auto-corrects Nanofox Movebank exports from
-# per-sample scaling (÷504) to per-burst scaling (÷18). vedba_sum here is the
-# rolling 3-hour sum of five 36-min windows, so divide by 5 × 18 = 90 bursts to
-# obtain mean VEDBA per one-second burst.
+# per-sample scaling (÷504) to per-burst scaling (÷18).
+# Sensor rows (`vedba`) are single 36-min windows (18 bursts), whereas location
+# rows (`vedba_sum`) are rolling 3-h sums of five 36-min windows (90 bursts).
+# Divide each by its own burst count so 36-min sensor rows are not under-scaled
+# by 5x, and compute thresholds on the 36-min sensor rows (avoiding double-
+# counting the same bursts via both `vedba` and `vedba_sum`).
 m_2025 <- m_df |>
   filter(tag_year == 2025) |>
   mutate(
-    vedba_window     = coalesce(vedba, vedba_sum),
-    vedba_per_sample = vedba_window / NANOFOX_BURSTS_PER_MSG
+    vedba_per_sample = case_when(
+      !is.na(vedba)     ~ vedba / NANOFOX_BURSTS_PER_WINDOW,
+      !is.na(vedba_sum) ~ vedba_sum / NANOFOX_BURSTS_PER_MSG,
+      TRUE              ~ NA_real_
+    )
   )
 
 vedba_thresh_2025 <- m_2025 |>
-  filter(vedba_per_sample > 0, !is.na(vedba_per_sample)) |>
+  filter(!is.na(vedba), vedba_per_sample > 0) |>
   summarise(th = median(vedba_per_sample)) |>
   pull(th)
+if (!is.finite(vedba_thresh_2025)) {
+  vedba_thresh_2025 <- m_2025 |>
+    filter(vedba_per_sample > 0, !is.na(vedba_per_sample)) |>
+    summarise(th = median(vedba_per_sample)) |>
+    pull(th)
+}
 
 m_2025 <- m_2025 |>
   mutate(flight_bout = !is.na(vedba_per_sample) & vedba_per_sample >= vedba_thresh_2025)
@@ -258,35 +294,65 @@ md_2024 <- md_2024 |>
   mutate(flight_bout = !is.na(vedba_per_sample) & vedba_per_sample >= vedba_thresh_2024)
 
 # ── 5. Individual-night modelling unit ────────────────────────────────────────
-# Night N = noon day N → noon day N+1; 12-h offset keeps nocturnal bouts intact
+# Night N = local solar noon day N → local solar noon day N+1; Haversine
+# displacement from end of consecutive previous night (or start of this night)
+# avoids underestimating perpendicular flights and captures TinyFox/1-fix nights.
 ml_night <- ml |>
   sf::st_drop_geometry() |>
-  mutate(night = as.Date(timestamp - lubridate::hours(12)),
-         net_displacement_km = displacement) |>
+  arrange(individual_local_identifier, timestamp) |>
+  mutate(
+    night = as.Date(as.POSIXct(
+      as.numeric(timestamp) + lon / 15 * 3600 - 12 * 3600,
+      origin = "1970-01-01", tz = "UTC"
+    )),
+    net_displacement_km = displacement
+  ) |>
   group_by(individual_local_identifier, night) |>
   summarise(
     n_fixes         = n(),
-    disp_start_km   = net_displacement_km[which.min(timestamp)],
-    disp_end_km     = net_displacement_km[which.max(timestamp)],
-    nightly_disp_km = disp_end_km - disp_start_km,
+    lon_start       = first(lon),
+    lat_start       = first(lat),
+    lon_end         = last(lon),
+    lat_end         = last(lat),
+    disp_start_km   = first(net_displacement_km),
+    disp_end_km     = last(net_displacement_km),
+    radial_disp_km  = disp_end_km - disp_start_km,
     bearing_deg     = bearing_from_deploy[which.max(net_displacement_km)],
-    max_altitude_m  = max(as.numeric(max_altitude_m), na.rm = TRUE),
-    .groups = "drop"
-  )
+    max_altitude_m  = safe_max(as.numeric(max_altitude_m)),
+    .groups = "drop_last"
+  ) |>
+  arrange(night, .by_group = TRUE) |>
+  mutate(
+    is_consec       = !is.na(lag(night)) & as.integer(night - lag(night)) == 1L,
+    ref_lon         = if_else(is_consec, lag(lon_end), lon_start),
+    ref_lat         = if_else(is_consec, lag(lat_end), lat_start),
+    nightly_disp_km = geosphere::distHaversine(cbind(ref_lon, ref_lat), cbind(lon_end, lat_end)) / 1000
+  ) |>
+  ungroup() |>
+  select(-is_consec, -ref_lon, -ref_lat)
 
 m_night <- m_df |>
-  mutate(night = as.Date(timestamp - lubridate::hours(12))) |>
+  mutate(
+    night = as.Date(as.POSIXct(
+      as.numeric(timestamp) + coalesce(lon, 0) / 15 * 3600 - 12 * 3600,
+      origin = "1970-01-01", tz = "UTC"
+    ))
+  ) |>
   group_by(individual_local_identifier, night) |>
   summarise(
-    temp_min_c   = min(coalesce(tinyfox_temperature_min_last_24h, external_temperature),
-                       na.rm = TRUE),
-    temp_max_c   = max(coalesce(tinyfox_temperature_max_last_24h, external_temperature),
-                       na.rm = TRUE),
-    pressure_min = min(coalesce(tinyfox_pressure_min_last_24h, barometric_pressure),
-                       na.rm = TRUE),
-    # 2025 (Nanofox): mean VEDBA per one-second burst. After import correction
-    # vedba_sum is a per-burst sum over 5 × 18 = 90 bursts.
-    vedba_effort = mean(coalesce(vedba_sum, vedba) / NANOFOX_BURSTS_PER_MSG, na.rm = TRUE),
+    temp_min_c   = safe_min(coalesce(tinyfox_temperature_min_last_24h, external_temperature)),
+    temp_max_c   = safe_max(coalesce(tinyfox_temperature_max_last_24h, external_temperature)),
+    pressure_min = safe_min(coalesce(tinyfox_pressure_min_last_24h, barometric_pressure)),
+    # 2025 (Nanofox): mean VEDBA per one-second burst. Prefer 36-min sensor rows
+    # (÷18 bursts) when present, falling back to 3-h location sums (÷90 bursts)
+    # without mixing or double-counting the two.
+    vedba_effort = if (any(!is.na(vedba))) {
+      mean(vedba / NANOFOX_BURSTS_PER_WINDOW, na.rm = TRUE)
+    } else if (any(!is.na(vedba_sum))) {
+      mean(vedba_sum / NANOFOX_BURSTS_PER_MSG, na.rm = TRUE)
+    } else {
+      NA_real_
+    },
     .groups = "drop"
   )
 
@@ -297,7 +363,10 @@ ggplot(m_night, aes(factor(year(night)), vedba_effort))+geom_violin()
 
 # Supplement 2024 effort from the normalised daily table
 md_night_2024 <- md_2024 |>
-  mutate(night = as.Date(timestamp - lubridate::hours(12))) |>
+  mutate(night = as.Date(as.POSIXct(
+    as.numeric(timestamp) + coalesce(lon, 0) / 15 * 3600 - 12 * 3600,
+    origin = "1970-01-01", tz = "UTC"
+  ))) |>
   group_by(individual_local_identifier, night) |>
   summarise(
     # 2024 (TinyfoxBatt): mean VEDBA per one-second burst.
@@ -415,8 +484,8 @@ if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
   } else {
     keep_pairs <- mig_nights |>
       transmute(individual_local_identifier,
-                dep_date = night, arr_date = night + 1L) |>
-      tidyr::pivot_longer(c(dep_date, arr_date), values_to = "keep_date") |>
+                prev_date = night - 1L, dep_date = night, arr_date = night + 1L) |>
+      tidyr::pivot_longer(c(prev_date, dep_date, arr_date), values_to = "keep_date") |>
       select(individual_local_identifier, keep_date)
 
     ml_mig <- ml_yr |>
@@ -665,7 +734,10 @@ print(table(good_nights$individual_local_identifier))
 ## ── Join nightly wind support to individual-night modelling unit ──────────────
 wind_night <- ml_annotated |>
   sf::st_drop_geometry() |>
-  mutate(night = as.Date(timestamp - hours(12))) |>
+  mutate(night = as.Date(as.POSIXct(
+    as.numeric(timestamp) + lon / 15 * 3600 - 12 * 3600,
+    origin = "1970-01-01", tz = "UTC"
+  ))) |>
   group_by(individual_local_identifier, night) |>
   summarise(
     wind_support_flight_mean = mean(wind_support_flight, na.rm = TRUE),
@@ -840,9 +912,23 @@ if (nrow(good_nights) > 0 && !is.null(ml_annotated) && nrow(ml_annotated) > 0) {
   }
 
   if (nrow(mig_fixes) > 0 && length(ws_lvl_cols) > 0) {
-    null_mat <- as.matrix(mig_fixes[, ws_lvl_cols, drop = FALSE])
+    # Terrain-aware null: mask below-ground pressure levels using ERA5 surface
+    # pressure (era5_sp, Pa -> hPa), matching annotate_era5().
+    null_mat <- vapply(ws_lvl_cols, function(cn) as.numeric(mig_fixes[[cn]]),
+                       numeric(nrow(mig_fixes)))
+    null_mat <- matrix(null_mat, nrow = nrow(mig_fixes), ncol = length(ws_lvl_cols))
+    ws_lvls_num <- as.numeric(sub("^wind_support_", "", ws_lvl_cols))
+    if ("era5_sp" %in% names(mig_fixes)) {
+      sp_hpa <- as.numeric(mig_fixes$era5_sp) / 100
+      mlvl   <- if ("matched_pressure_level" %in% names(mig_fixes)) as.numeric(mig_fixes$matched_pressure_level) else rep(NA_real_, nrow(mig_fixes))
+      p_floor <- ifelse(is.finite(sp_hpa) & is.finite(mlvl), pmax(sp_hpa, mlvl),
+                        ifelse(is.finite(sp_hpa), sp_hpa, NA_real_))
+      below_g <- outer(p_floor, ws_lvls_num, function(pf, lv) is.finite(pf) & lv > pf)
+      null_mat[below_g] <- NA_real_
+    }
     message("null_mat range: ", paste(round(range(null_mat, na.rm = TRUE), 2), collapse = " – "))
-    mig_fixes$ws_null <- rowMeans(null_mat, na.rm = TRUE)
+    mig_fixes$ws_null   <- rowMeans(null_mat, na.rm = TRUE)
+    mig_fixes$n_lvls_ag <- rowSums(!is.na(null_mat))
 
     ws_night <- mig_fixes |>
       filter(!is.na(wind_support_flight)) |>
@@ -852,19 +938,20 @@ if (nrow(good_nights) > 0 && !is.null(ml_annotated) && nrow(ml_annotated) > 0) {
         ws_best     = mean(best_wind_support,   na.rm = TRUE),
         ws_null     = mean(ws_null,             na.rm = TRUE),
         at_best_pct = mean(at_best_wind,        na.rm = TRUE) * 100,
+        chance_pct  = mean(ifelse(n_lvls_ag > 0, 100 / n_lvls_ag, NA_real_), na.rm = TRUE),
         n_fixes     = n(),
         .groups     = "drop"
       )
 
     ws_long <- ws_night |>
       select(individual_local_identifier, night_date,
-             `Random\n(mean levels)` = ws_null,
+             `Random\n(above ground)` = ws_null,
              `Observed\n(flight level)` = ws_flight,
              `Best available` = ws_best) |>
       pivot_longer(-c(individual_local_identifier, night_date),
                    names_to = "source", values_to = "ws_ms") |>
       mutate(source = factor(source,
-                             levels = c("Random\n(mean levels)",
+                             levels = c("Random\n(above ground)",
                                         "Observed\n(flight level)",
                                         "Best available")))
 
@@ -885,15 +972,24 @@ if (nrow(good_nights) > 0 && !is.null(ml_annotated) && nrow(ml_annotated) > 0) {
       ) +
       theme_bw(base_size = 12)
 
-    # Panel B: % of fixes at optimal pressure level vs chance
-    # (only available when flight pressure is recorded; NanoFox 2025 omits it)
-    at_best_data <- ws_night |> filter(!is.nan(at_best_pct) & !is.na(at_best_pct))
+    # Panel B: % of fixes at optimal pressure level vs terrain-aware chance
+    # Aggregate per individual so multiple nights do not stack past 100%.
+    at_best_indiv <- mig_fixes |>
+      filter(!is.na(at_best_wind)) |>
+      group_by(individual_local_identifier) |>
+      summarise(
+        at_best_pct = mean(at_best_wind, na.rm = TRUE) * 100,
+        n_nights    = n_distinct(night_date),
+        n_fixes     = n(),
+        .groups     = "drop"
+      )
 
     library(cowplot)
-    if (nrow(at_best_data) > 0) {
-      chance_pct <- 100 / length(p_levels)
+    if (nrow(at_best_indiv) > 0) {
+      chance_pct <- mean(ws_night$chance_pct, na.rm = TRUE)
+      if (!is.finite(chance_pct)) chance_pct <- 100 / length(p_levels)
 
-      p_at_best <- ggplot(at_best_data,
+      p_at_best <- ggplot(at_best_indiv,
                           aes(x = reorder(individual_local_identifier, at_best_pct),
                               y = at_best_pct,
                               fill = individual_local_identifier)) +
@@ -903,7 +999,7 @@ if (nrow(good_nights) > 0 && !is.null(ml_annotated) && nrow(ml_annotated) > 0) {
                  label = sprintf("Chance (%.0f%%)", chance_pct),
                  hjust = 0, vjust = -0.4, col = "grey40", size = 3.5) +
         scale_fill_viridis_d() +
-        coord_flip() +
+        coord_flip(ylim = c(0, 100)) +
         labs(
           title = "% fixes at optimal wind level",
           x     = NULL,
@@ -923,13 +1019,25 @@ if (nrow(good_nights) > 0 && !is.null(ml_annotated) && nrow(ml_annotated) > 0) {
            p_selectivity, width = 14, height = 6)
     message(sprintf("Saved: %s", file.path(out_dir, "wind_selectivity_summary.pdf")))
 
-    # Simple Wilcoxon test: is observed wind support greater than random?
-    if (nrow(ws_night) >= 3) {
+    # Paired Wilcoxon tests: night-level and individual-mean (avoids pseudoreplication)
+    if (sum(complete.cases(ws_night$ws_flight, ws_night$ws_null)) >= 3) {
       wt <- wilcox.test(ws_night$ws_flight, ws_night$ws_null,
                         paired = TRUE, alternative = "greater")
       message(sprintf(
-        "Wilcoxon signed-rank (observed > random): V = %.0f, p = %.4f, n = %d nights",
+        "Wilcoxon signed-rank (nights, observed > random): V = %.0f, p = %.4f, n = %d nights",
         wt$statistic, wt$p.value, nrow(ws_night)
+      ))
+    }
+    ws_indiv <- ws_night |>
+      group_by(individual_local_identifier) |>
+      summarise(ws_flight = mean(ws_flight, na.rm = TRUE),
+                ws_null   = mean(ws_null,   na.rm = TRUE), .groups = "drop")
+    if (sum(complete.cases(ws_indiv$ws_flight, ws_indiv$ws_null)) >= 3) {
+      wt_ind <- wilcox.test(ws_indiv$ws_flight, ws_indiv$ws_null,
+                            paired = TRUE, alternative = "greater")
+      message(sprintf(
+        "Wilcoxon signed-rank (individuals, observed > random): V = %.0f, p = %.4f, n = %d individuals",
+        wt_ind$statistic, wt_ind$p.value, nrow(ws_indiv)
       ))
     }
   }
@@ -1060,7 +1168,10 @@ library(lme4)
 
 cloud_night <- ml_annotated |>
   sf::st_drop_geometry() |>
-  mutate(night = as.Date(timestamp - hours(12))) |>
+  mutate(night = as.Date(as.POSIXct(
+    as.numeric(timestamp) + lon / 15 * 3600 - 12 * 3600,
+    origin = "1970-01-01", tz = "UTC"
+  ))) |>
   group_by(individual_local_identifier, night) |>
   summarise(
     tcc_night_mean = mean(era5_tcc, na.rm = TRUE),
@@ -1134,7 +1245,11 @@ ggsave("../../../Dropbox/MPI/Moths/Plots/Moth_CloudCover_WindSelection.pdf",
 straight_cloud <- individual_night |>
   filter(!is.na(track_r), !is.na(tcc_night_mean))
 
-fit_straight_cloud <- lm(track_r ~ tcc_night_mean, data = straight_cloud)
+fit_straight_cloud <- if (sum(table(straight_cloud$individual_local_identifier) >= 2) >= 3) {
+  lmer(track_r ~ tcc_night_mean + (1 | individual_local_identifier), data = straight_cloud)
+} else {
+  lm(track_r ~ tcc_night_mean, data = straight_cloud)
+}
 summary(fit_straight_cloud)
 
 p_straight_cloud <- ggplot(straight_cloud, aes(tcc_night_mean, track_r)) +

@@ -61,12 +61,15 @@ md_env <- md_env[,!grepl(pattern = "individual_local_identifier.", names(md_env)
 # md_env$season <- factor(md_env$season, levels = c("Spring", "Fall"))
 
 # calculate wind features
+# dist_prev is in km; convert to metres so dist_prev_m / dt_prev (s) gives m/s
+# matching ERA5 u/v units inside calculate_wind_features().
+md_env$dist_prev_m <- as.numeric(md_env$dist_prev) * 1000
 source("../SigfoxTagPrep/R/calculate_wind_features.R")
 md_wind <- calculate_wind_features(
   data = md_env,
   u_col_base = "u10",
   v_col_base = "v10",
-  distance_col = "dist_prev",
+  distance_col = "dist_prev_m",
   time_diff_col = "dt_prev",
   bearing_col = "azimuth_prev",
   offsets = -2:2,
@@ -78,7 +81,7 @@ md_wind <- calculate_wind_features(
   data = md_wind,
   u_col_base = "u100",
   v_col_base = "v100",
-  distance_col = "dist_prev",
+  distance_col = "dist_prev_m",
   time_diff_col = "dt_prev",
   bearing_col = "azimuth_prev",
   offsets = -2:2,

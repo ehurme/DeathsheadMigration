@@ -182,7 +182,7 @@ wc_locs <- wc_locs |>
     location_error_m = radius_m,
     is_deploy, deploy_time,
     tag_pressure_hpa = coalesce(p_min_3h, pressure_now_mbar),
-    max_altitude_m   = NA_real_,
+    max_altitude_m   = pressure_to_altitude_m(coalesce(p_min_3h, pressure_now_mbar)),
     temp_min_c       = coalesce(temp_min_3h_c, t_avg_min),
     temp_max_c       = coalesce(temp_max_3h_c, t_avg_max),
     tag_fell_off     = NA
@@ -211,10 +211,20 @@ stopifnot(identical(names(mb_locs), harmonised_cols),
           identical(names(wc_locs), harmonised_cols),
           identical(names(ctt_locs), harmonised_cols))
 
-# Movement metrics recomputed identically for every source. Night N = noon
-# day N -> noon day N+1 (UTC), as in moth_move2.R.
-locs <- bind_rows(mb_locs, wc_locs, ctt_locs) |>
-  filter(!is.na(lon), !is.na(lat), !is.na(timestamp)) |>
+# Movement metrics recomputed identically for every source.
+# Drop fixes flagged as tag_fell_off == TRUE so dropped/stationary tags do not
+# contaminate active_days, nightly summaries, or weather analyses.
+# Night N = local solar noon day N -> local solar noon day N+1, matching
+# wildcloud_2026.R, ctt_tracks.R, and find_complete_nights().
+locs_raw <- bind_rows(mb_locs, wc_locs, ctt_locs) |>
+  filter(!is.na(lon), !is.na(lat), !is.na(timestamp))
+
+n_fell_off <- sum(locs_raw$tag_fell_off %in% TRUE)
+if (n_fell_off > 0)
+  message("Dropping ", n_fell_off, " fix(es) flagged tag_fell_off == TRUE")
+
+locs <- locs_raw |>
+  filter(is.na(tag_fell_off) | !tag_fell_off) |>
   arrange(individual_local_identifier, timestamp, desc(is_deploy)) |>
   distinct(individual_local_identifier, timestamp, .keep_all = TRUE) |>
   group_by(individual_local_identifier) |>
@@ -227,7 +237,10 @@ locs <- bind_rows(mb_locs, wc_locs, ctt_locs) |>
     ground_speed        = dist_prev * 1000 / dt_prev,
     displacement        = distHaversine(cbind(first(lon), first(lat)), cbind(lon, lat)) / 1000,
     bearing_from_deploy = geosphere::bearing(cbind(first(lon), first(lat)), cbind(lon, lat)) %% 360,
-    night               = as.Date(timestamp - hours(12))
+    night               = as.Date(as.POSIXct(
+      as.numeric(timestamp) + lon / 15 * 3600 - 12 * 3600,
+      origin = "1970-01-01", tz = "UTC"
+    ))
   ) |>
   ungroup()
 
@@ -386,20 +399,39 @@ p_gmm
 save_plot_retry(file.path(map_dir, "gmm_displacement_all.png"), p_gmm, width = 9, height = 5, dpi = 300)
 
 ## ---- 4. Individual-night modelling unit -------------------------------------
+# Nightly displacement = Haversine distance from the end of consecutive previous
+# night (daytime roost before flight, or previous evening burst for 2024
+# TinyFox) to the end of this night; falls back to start->end within the night
+# on the first night or after a multi-day gap. This avoids underestimating
+# flights perpendicular to the release vector and captures 1-fix / TinyFox nights.
 individual_night <- locs |>
+  arrange(individual_local_identifier, timestamp) |>
   group_by(individual_local_identifier, tag_year, source, night) |>
   summarise(
     n_fixes         = sum(!is_deploy),
-    disp_start_km   = displacement[which.min(timestamp)],
-    disp_end_km     = displacement[which.max(timestamp)],
-    nightly_disp_km = disp_end_km - disp_start_km,
+    lon_start       = first(lon),
+    lat_start       = first(lat),
+    lon_end         = last(lon),
+    lat_end         = last(lat),
+    disp_start_km   = first(displacement),
+    disp_end_km     = last(displacement),
+    radial_disp_km  = disp_end_km - disp_start_km,
     bearing_deg     = bearing_from_deploy[which.max(displacement)],
     max_altitude_m  = safe_max(max_altitude_m),
     temp_min_c      = safe_min(temp_min_c),
     temp_max_c      = safe_max(temp_max_c),
     pressure_min    = safe_min(tag_pressure_hpa),
-    .groups = "drop"
+    .groups = "drop_last"
   ) |>
+  arrange(night, .by_group = TRUE) |>
+  mutate(
+    is_consec       = !is.na(lag(night)) & as.integer(night - lag(night)) == 1L,
+    ref_lon         = if_else(is_consec, lag(lon_end), lon_start),
+    ref_lat         = if_else(is_consec, lag(lat_end), lat_start),
+    nightly_disp_km = distHaversine(cbind(ref_lon, ref_lat), cbind(lon_end, lat_end)) / 1000
+  ) |>
+  ungroup() |>
+  select(-is_consec, -ref_lon, -ref_lat) |>
   left_join(select(indiv_summary, individual_local_identifier, movement_class),
             by = "individual_local_identifier")
 
@@ -428,10 +460,13 @@ annotate_year <- function(yr) {
     warning("No migration nights for ", yr, ". Annotating full year.")
     m_mig <- m_yr
   } else {
-    # keep the departure and arrival calendar days of each candidate night
+    # Keep the preceding, departure, and arrival calendar days of each
+    # candidate night so evening-only tags (2024 TinyFox) retain their
+    # preceding departure fix before ERA5 annotation and find_complete_nights().
     keep_pairs <- mig_nights |>
-      transmute(individual_local_identifier, dep_date = night, arr_date = night + 1L) |>
-      pivot_longer(c(dep_date, arr_date), values_to = "keep_date")
+      transmute(individual_local_identifier,
+                prev_date = night - 1L, dep_date = night, arr_date = night + 1L) |>
+      pivot_longer(c(prev_date, dep_date, arr_date), values_to = "keep_date")
     m_mig <- m_yr |>
       filter(paste(individual_local_identifier, as.Date(timestamp)) %in%
                paste(keep_pairs$individual_local_identifier, keep_pairs$keep_date))
@@ -461,6 +496,12 @@ annotate_year <- function(yr) {
 tag_years <- sort(unique(locs$tag_year))
 ann_list  <- setNames(purrr::map(tag_years, annotate_year), tag_years)
 ml_annotated <- do.call(mt_stack, c(unname(ann_list), list(.track_combine = "check_unique")))
+# Synoptic-pressure-corrected altitude (m asl) using ERA5 MSLP when available
+if ("era5_msl" %in% names(ml_annotated)) {
+  p0_hpa <- ifelse(is.finite(as.numeric(ml_annotated$era5_msl)) & as.numeric(ml_annotated$era5_msl) > 0,
+                   as.numeric(ml_annotated$era5_msl) / 100, 1013.25)
+  ml_annotated$altitude_asl_m <- pressure_to_altitude_m(ml_annotated$tag_pressure_hpa, p0_hpa = p0_hpa)
+}
 message("\nCombined annotated dataset: ", nrow(ml_annotated), " rows")
 
 ## ---- Candidate migration nights overview map --------------------------------
@@ -553,7 +594,10 @@ print(dplyr::count(good_nights, tag_year, source))
 wind_night <- ml_annotated |>
   st_drop_geometry() |>
   as.data.frame() |>
-  mutate(night = as.Date(timestamp - hours(12))) |>
+  mutate(night = as.Date(as.POSIXct(
+    as.numeric(timestamp) + lon / 15 * 3600 - 12 * 3600,
+    origin = "1970-01-01", tz = "UTC"
+  ))) |>
   group_by(individual_local_identifier, night) |>
   summarise(
     wind_support_flight_mean = mean(wind_support_flight, na.rm = TRUE),
@@ -562,6 +606,7 @@ wind_night <- ml_annotated |>
     airspeed_flight_mean     = mean(airspeed_flight,     na.rm = TRUE),
     best_wind_support_mean   = mean(best_wind_support,   na.rm = TRUE),
     at_best_wind_pct         = mean(at_best_wind,        na.rm = TRUE),
+    max_altitude_asl_m       = if ("altitude_asl_m" %in% names(pick(everything()))) safe_max(altitude_asl_m) else NA_real_,
     matched_pressure_mode    = {
       lv <- matched_pressure_level[!is.na(matched_pressure_level)]
       if (length(lv) > 0) as.numeric(names(sort(table(lv), decreasing = TRUE)[1])) else NA_real_
@@ -679,7 +724,22 @@ if (nrow(mig_fixes) > 0) {
   }
 
   if (length(ws_lvl_cols) > 0) {
-    mig_fixes$ws_null <- rowMeans(as.matrix(mig_fixes[, ws_lvl_cols, drop = FALSE]), na.rm = TRUE)
+    # Terrain-aware null: mask below-ground pressure levels (level > p_floor)
+    # using ERA5 surface pressure (era5_sp, Pa -> hPa), matching annotate_era5().
+    ws_null_mat <- vapply(ws_lvl_cols, function(cn) as.numeric(mig_fixes[[cn]]),
+                          numeric(nrow(mig_fixes)))
+    ws_null_mat <- matrix(ws_null_mat, nrow = nrow(mig_fixes), ncol = length(ws_lvl_cols))
+    ws_lvls_num <- as.numeric(sub("^wind_support_", "", ws_lvl_cols))
+    if ("era5_sp" %in% names(mig_fixes)) {
+      sp_hpa <- as.numeric(mig_fixes$era5_sp) / 100
+      mlvl   <- if ("matched_pressure_level" %in% names(mig_fixes)) as.numeric(mig_fixes$matched_pressure_level) else rep(NA_real_, nrow(mig_fixes))
+      p_floor <- ifelse(is.finite(sp_hpa) & is.finite(mlvl), pmax(sp_hpa, mlvl),
+                        ifelse(is.finite(sp_hpa), sp_hpa, NA_real_))
+      below_g <- outer(p_floor, ws_lvls_num, function(pf, lv) is.finite(pf) & lv > pf)
+      ws_null_mat[below_g] <- NA_real_
+    }
+    mig_fixes$ws_null <- rowMeans(ws_null_mat, na.rm = TRUE)
+    mig_fixes$n_lvls_ag <- rowSums(!is.na(ws_null_mat))
 
     ws_night <- mig_fixes |>
       filter(!is.na(wind_support_flight)) |>
@@ -689,18 +749,19 @@ if (nrow(mig_fixes) > 0) {
         ws_best     = mean(best_wind_support,   na.rm = TRUE),
         ws_null     = mean(ws_null,             na.rm = TRUE),
         at_best_pct = mean(at_best_wind,        na.rm = TRUE) * 100,
+        chance_pct  = mean(ifelse(n_lvls_ag > 0, 100 / n_lvls_ag, NA_real_), na.rm = TRUE),
         n_fixes     = n(),
         .groups     = "drop"
       )
 
     ws_long <- ws_night |>
       select(individual_local_identifier, tag_year, night_date,
-             `Random\n(mean levels)` = ws_null,
+             `Random\n(above ground)` = ws_null,
              `Observed\n(flight level)` = ws_flight,
              `Best available` = ws_best) |>
       pivot_longer(-c(individual_local_identifier, tag_year, night_date),
                    names_to = "level", values_to = "ws_ms") |>
-      mutate(level = factor(level, levels = c("Random\n(mean levels)",
+      mutate(level = factor(level, levels = c("Random\n(above ground)",
                                               "Observed\n(flight level)", "Best available")))
 
     p_ws_comp <- ggplot(ws_long, aes(level, ws_ms)) +
@@ -717,12 +778,21 @@ if (nrow(mig_fixes) > 0) {
            x = NULL, y = "Mean nightly wind support (m/s)") +
       theme_bw(base_size = 12)
 
-    # % of fixes at the optimal pressure level vs chance (needs tag pressure,
-    # so CTT nights never contribute)
-    at_best_data <- filter(ws_night, is.finite(at_best_pct))
-    if (nrow(at_best_data) > 0) {
-      chance_pct <- 100 / length(p_levels)
-      p_at_best <- ggplot(at_best_data,
+    # % of fixes at the optimal pressure level vs terrain-aware chance
+    # Aggregate per individual so multiple nights do not stack past 100%.
+    at_best_indiv <- mig_fixes |>
+      filter(!is.na(at_best_wind)) |>
+      group_by(individual_local_identifier, tag_year) |>
+      summarise(
+        at_best_pct = mean(at_best_wind, na.rm = TRUE) * 100,
+        n_nights    = n_distinct(night_date),
+        n_fixes     = n(),
+        .groups     = "drop"
+      )
+    if (nrow(at_best_indiv) > 0) {
+      chance_pct <- mean(ws_night$chance_pct, na.rm = TRUE)
+      if (!is.finite(chance_pct)) chance_pct <- 100 / length(p_levels)
+      p_at_best <- ggplot(at_best_indiv,
                           aes(reorder(individual_local_identifier, at_best_pct), at_best_pct,
                               fill = factor(tag_year))) +
         geom_col(alpha = 0.8) +
@@ -730,7 +800,7 @@ if (nrow(mig_fixes) > 0) {
         annotate("text", x = 0.6, y = chance_pct, label = sprintf("Chance (%.0f%%)", chance_pct),
                  hjust = 0, vjust = -0.4, colour = "grey40", size = 3.5) +
         scale_fill_manual(values = setNames(year_legend$colour, year_legend$tag_year), guide = "none") +
-        coord_flip() +
+        coord_flip(ylim = c(0, 100)) +
         labs(title = "% fixes at optimal wind level", x = NULL,
              y = "% of migration-night fixes at best pressure level") +
         theme_bw(base_size = 12)
@@ -745,10 +815,20 @@ if (nrow(mig_fixes) > 0) {
                     width = 14, height = 6)
 
     # Is observed wind support greater than random?
+    # Report both night-level and individual-mean paired tests (avoids pseudoreplication).
     if (sum(complete.cases(ws_night$ws_flight, ws_night$ws_null)) >= 3) {
       wt <- wilcox.test(ws_night$ws_flight, ws_night$ws_null, paired = TRUE, alternative = "greater")
-      message(sprintf("Wilcoxon signed-rank (observed > random): V = %.0f, p = %.4f, n = %d nights",
+      message(sprintf("Wilcoxon signed-rank (nights, observed > random): V = %.0f, p = %.4f, n = %d nights",
                       wt$statistic, wt$p.value, nrow(ws_night)))
+    }
+    ws_indiv <- ws_night |>
+      group_by(individual_local_identifier) |>
+      summarise(ws_flight = mean(ws_flight, na.rm = TRUE),
+                ws_null   = mean(ws_null,   na.rm = TRUE), .groups = "drop")
+    if (sum(complete.cases(ws_indiv$ws_flight, ws_indiv$ws_null)) >= 3) {
+      wt_ind <- wilcox.test(ws_indiv$ws_flight, ws_indiv$ws_null, paired = TRUE, alternative = "greater")
+      message(sprintf("Wilcoxon signed-rank (individuals, observed > random): V = %.0f, p = %.4f, n = %d individuals",
+                      wt_ind$statistic, wt_ind$p.value, nrow(ws_indiv)))
     }
   }
 }

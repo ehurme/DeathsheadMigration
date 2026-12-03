@@ -21,7 +21,8 @@ vars <- c("u10","v10","t2m",
           "u100","v100",
           "i10fg","tcc")
 
-load("../../../Dropbox/MPI/Noctule/Data/rdata/move_icarus_bats.robj")
+# NOTE: removed stray `load("../../../Dropbox/MPI/Noctule/Data/rdata/move_icarus_bats.robj")`
+# that previously overwrote the moth `md` object loaded on line 9.
 
 md$.row_id <- seq_len(nrow(md))
 md_sunset <- md
