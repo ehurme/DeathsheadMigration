@@ -10,8 +10,11 @@
 # moved. Everything below therefore treats the straight line between two
 # fixes as a lower bound on distance flown, and dashes long gaps on maps.
 #
-# Inputs:  CTT detection exports   Data/*detections_export*.csv
-#          2026 tagging sheet      Data/Moth tagging 2026.xlsx (firmware == "CTT")
+# Inputs:  CTT detection exports   Data/*detections*.csv, Data/CTT/*detections*.csv,
+#                                  and *detections*.csv inside Data/CTT/*.zip
+#                                  (CTT portal exports, one file per project/order)
+#          2026 tagging sheet      Data/Moth tagging 2026.xlsx (firmware == "CTT"),
+#                                  plus ctt_extra_meta below for tags not yet on it
 # Outputs: Data/rdata/ctt_2026_move2.robj and plots in Plots/CTT/
 # =============================================================================
 
@@ -49,9 +52,12 @@ save_plot_retry <- function(filename, plot, ..., max_tries = 6, wait_s = 3) {
 dropbox_moths <- "../../../Dropbox/MPI/Moths"
 data_dir   <- file.path(dropbox_moths, "Data")
 meta_file  <- file.path(data_dir, "Moth tagging 2026.xlsx")
-# All exports are read and de-duplicated, so newer exports can simply be
-# dropped into Data/ alongside older ones.
-ctt_files  <- list.files(data_dir, pattern = "detections_export.*\\.csv$", full.names = TRUE)
+ctt_dir    <- file.path(data_dir, "CTT")
+# All exports are read and de-duplicated, so newer exports (loose CSVs or the
+# portal's zip) can simply be dropped into Data/CTT/ alongside older ones.
+ctt_pattern <- "detections.*\\.csv$"
+ctt_files  <- list.files(c(data_dir, ctt_dir), pattern = ctt_pattern, full.names = TRUE)
+ctt_zips   <- list.files(ctt_dir, pattern = "\\.zip$", full.names = TRUE)
 out_dir    <- file.path(dropbox_moths, "Plots/CTT")
 rdata_file <- file.path(data_dir, "rdata/ctt_2026_move2.robj")
 if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
@@ -66,14 +72,44 @@ map_buffer_deg      <- 0.5  # padding around the overview map
 # Manual deployment times for tags whose sheet entry is date-only or wrong.
 # 573B8D0E has only an Excel date (2026-09-29) in the sheet, yet was detected
 # at its capture site from 2026-09-28 20:46 UTC, so those fixes currently
-# count as pre-release. Once the release time is known, add e.g.
+# count as pre-release. CTT's deployment table (upd021026) gives the release
+# date as 2026-09-28 but no time. Once the release time is known, add e.g.
 #   tibble(tag_id = "573B8D0E", deploy_time = as.POSIXct("2026-09-28 20:00", tz = deploy_tz))
 deploy_overrides <- tibble(tag_id = character(), deploy_time = as.POSIXct(character(), tz = deploy_tz))
 
+# CTT tags released but not (yet) on the tagging sheet. Values transcribed from
+# CTT's deployment table (DHM_deployment_table_upd021026.xlsx, inside the
+# Data/CTT/ export zip). Times are local wall-clock in each row's tz. Rows are
+# ignored once the tag appears on the sheet, so moving them there is safe.
+ctt_extra_meta <- tribble(
+  ~tag_id,    ~contact, ~sex, ~weight, ~release_local,     ~tz,             ~deploy_lat, ~deploy_lon,
+  # Nantwich, UK, release 3 (tagged 29 Sep by D. Kishkinev, released by A. Pakhomov)
+  "4FAB2C3D", "Dmitry", "m",  3.3,     "2026-09-30 18:30", "Europe/London", 53.051459,   -2.511723,
+  "1BA1B976", "Dmitry", "f",  2.5,     "2026-09-30 18:30", "Europe/London", 53.051459,   -2.511723,
+  "9B8268B9", "Dmitry", "f",  2.67,    "2026-09-30 18:30", "Europe/London", 53.051459,   -2.511723
+) |>
+  mutate(
+    deploy_time      = purrr::map2_vec(release_local, tz, \(t, z) with_tz(ymd_hm(t, tz = z), "UTC")),
+    deploy_has_clock = TRUE,
+    weight_with_tag  = weight + 0.2  # BluBat tag mass, g
+  ) |>
+  select(-release_local, -tz)
+
 ## ---- 0. Load CTT detections ---------------------------------------------
-message("Reading ", length(ctt_files), " CTT export(s)")
-det_raw <- ctt_files |>
-  purrr::map(\(f) read_csv(f, col_types = cols(.default = "c"))) |>
+read_ctt_csv <- function(file) read_csv(file, col_types = cols(.default = "c"), show_col_types = FALSE)
+
+# CSVs inside the portal zips are read in place, without extracting them
+zip_tables <- ctt_zips |>
+  purrr::map(\(z) {
+    members <- unzip(z, list = TRUE)$Name
+    members <- members[str_detect(basename(members), ctt_pattern)]
+    purrr::map(members, \(m) read_ctt_csv(unz(z, m)))
+  }) |>
+  list_flatten()
+
+message("Reading ", length(ctt_files), " CTT CSV(s) and ", length(zip_tables),
+        " CSV(s) from ", length(ctt_zips), " zip(s)")
+det_raw <- c(purrr::map(ctt_files, read_ctt_csv), zip_tables) |>
   list_rbind() |>
   mutate(
     tag_id    = toupper(tag_id),
@@ -100,6 +136,13 @@ meta <- read_tagging_sheet(meta_file, tz = deploy_tz, overrides = deploy_overrid
   select(tag_id, contact, sex, weight, weight_with_tag,
          deploy_time, deploy_has_clock, deploy_lat, deploy_lon)
 
+extra_used <- ctt_extra_meta |> filter(!tag_id %in% meta$tag_id)
+if (nrow(extra_used)) {
+  message("  Release data from ctt_extra_meta (not on tagging sheet): ",
+          paste(extra_used$tag_id, collapse = ", "))
+  meta <- bind_rows(meta, extra_used)
+}
+
 if (any(!meta$deploy_has_clock, na.rm = TRUE))
   warning("Date-only deployment time (local midnight used) for: ",
           paste(meta$tag_id[meta$deploy_has_clock %in% FALSE], collapse = ", "),
@@ -113,8 +156,19 @@ if (length(no_det <- setdiff(meta$tag_id, det$tag_id)))
 ## ---- 2. Join, flag pre-release fixes, add release point -------------------
 # Tags are switched on and tested before release, so detections before the
 # deployment time are kept only for the diagnostic timeline.
+# A release point is added only for tags heard at least once after release;
+# a tag with nothing after release would be a one-point "track".
+post_release <- det |>
+  inner_join(meta |> select(tag_id, deploy_time), by = "tag_id") |>
+  filter(timestamp >= deploy_time) |>
+  distinct(tag_id) |>
+  pull(tag_id)
+if (length(no_post <- setdiff(intersect(meta$tag_id, det$tag_id), post_release)))
+  message("  Only pre-release detections (left out of tracks) for: ",
+          paste(no_post, collapse = ", "))
+
 deploy_pts <- meta |>
-  filter(!is.na(deploy_lat), !is.na(deploy_time)) |>
+  filter(!is.na(deploy_lat), !is.na(deploy_time), tag_id %in% post_release) |>
   transmute(tag_id, timestamp = deploy_time, lat = deploy_lat, lon = deploy_lon,
             source = "deployment")
 
