@@ -24,9 +24,9 @@
 library(tidyverse)
 library(glmmTMB)
 library(lme4)
-library(emmeans)
 
 # Optional packages (checked gracefully with requireNamespace)
+# - emmeans         (conditional predicted means & pairwise contrasts)
 # - DHARMa          (residual & temporal autocorrelation diagnostics)
 # - performance     (Nakagawa R2, ICC, singularity/convergence checks)
 # - marginaleffects (population-averaged marginal comparisons from GLMM)
@@ -69,7 +69,7 @@ is_full_factorial <- function(df, min_per_cell = 3L) {
   if (!all(c("landscape", "stars", "milkyway") %in% names(df))) return(FALSE)
   if (any(is.na(df$landscape) | is.na(df$stars) | is.na(df$milkyway))) return(FALSE)
   cell_counts <- df |>
-    count(landscape, stars, milkyway)
+    dplyr::count(landscape, stars, milkyway)   # mclust masks count()
   nrow(cell_counts) == 8L && all(cell_counts$n >= min_per_cell)
 }
 
@@ -183,7 +183,20 @@ prepare_cue_data <- function(trials_df,
                              response_col = primary_response,
                              min_fly = min_prop_flying,
                              max_stops = max_flight_stops,
-                             min_dur = min_duration_sec) {
+                             min_dur = min_duration_sec,
+                             cue_trials_only = TRUE) {
+  # Keep only trials from the Landscape x Stars x Milky Way experiment (configs
+  # mapped to binary cues). Unmapped configs (e.g. altitude night-sky runs) are
+  # a different experiment and would otherwise enter as extra `condition` levels.
+  if (cue_trials_only && all(c("landscape", "stars", "milkyway") %in% names(trials_df))) {
+    keep <- !is.na(trials_df$landscape) & !is.na(trials_df$stars) & !is.na(trials_df$milkyway)
+    if (!any(keep)) {
+      stop("No trials have mapped cues (landscape/stars/milkyway all NA). ",
+           "Check `cue_lookup_table` in R/vr_extract_trials.R and re-run extraction.")
+    }
+    trials_df <- trials_df[keep, , drop = FALSE]
+  }
+
   df <- trials_df |>
     mutate(
       animal_id       = factor(animal_id),
@@ -208,16 +221,17 @@ prepare_cue_data <- function(trials_df,
   # QC-filtered subset for straightness modeling
   df_qc <- df |>
     filter(pass_qc, is.finite(y_raw)) |>
-    group_by(session_id) |>
-    arrange(session_trial_order, .by_group = TRUE) |>
+    arrange(session_id, session_trial_order) |>
     mutate(
-      # Factor time index required by glmmTMB::ar1()
-      trial_fac   = factor(session_trial_order),
+      # Factor time index required by glmmTMB::ar1(). Built ungrouped with
+      # explicit levels 1..max: inside group_by() each session got its own
+      # levels, and combining them put gaps from QC-dropped trials out of order
+      # (e.g. 1,2,4,3,5), which scrambles ar1 adjacency.
+      trial_fac   = factor(session_trial_order,
+                           levels = seq_len(max(session_trial_order))),
       # Continuous time coordinate required by glmmTMB::ou()
-      elapsed_num = glmmTMB::numFactor(round(elapsed_min, 4))
-    ) |>
-    ungroup() |>
-    mutate(
+      elapsed_num = glmmTMB::numFactor(round(elapsed_min, 4)),
+
       trial_order_z = as.numeric(scale(trial_order)),
       elapsed_min_z = as.numeric(scale(elapsed_min)),
       y_beta        = squeeze_unit_interval(y_raw),
@@ -574,16 +588,24 @@ fit_stage4_robust_inference <- function(df_qc, best_mod, design_mode,
 
   # 4B. Logit-LMM + Small-sample CR2 RVE via clubSandwich (recommended when
   #     number of moths is moderate, Table 2 & p. 12-13 of Yang et al. 2026)
-  f_lmm <- stats::as.formula(paste0("y_logit ~ ", cue_info$rhs, " + ", cov_rhs, " + ", re_rhs))
+  # clubSandwich only supports strictly nested random effects, so crossed
+  # date / rig intercepts are dropped here (CR2 by animal covers dependence).
+  re_nested <- gsub(" \\+ \\(1 \\| (experiment_date|vr)\\)", "", re_rhs)
+  f_lmm <- stats::as.formula(paste0("y_logit ~ ", cue_info$rhs, " + ", cov_rhs, " + ", re_nested))
   lmm_fit <- tryCatch(lme4::lmer(f_lmm, data = df_qc, REML = TRUE), error = function(e) NULL)
   out$logit_lmm <- lmm_fit
   if (!is.null(lmm_fit) && requireNamespace("clubSandwich", quietly = TRUE)) {
     out$logit_lmm_cr2 <- tryCatch(
-      as_tibble(clubSandwich::coef_test(lmm_fit, vcov = "CR2", cluster = df_qc$animal_id),
-                rownames = "term"),
-      error = function(e) NULL
+      as_tibble(clubSandwich::coef_test(lmm_fit, vcov = "CR2",
+                                        cluster = lmm_fit@frame$animal_id)),
+      error = function(e) {
+        message("  [warn] CR2 RVE failed: ", conditionMessage(e))
+        NULL
+      }
     )
-    message("  Computed CR2 small-sample cluster-robust SEs on logit-LMM.")
+    if (!is.null(out$logit_lmm_cr2)) {
+      message("  Computed CR2 small-sample cluster-robust SEs on logit-LMM.")
+    }
   }
 
   # 4C. Marginal GEE with AR(1) working correlation (population-averaged estimand)
@@ -597,7 +619,7 @@ fit_stage4_robust_inference <- function(df_qc, best_mod, design_mode,
         data    = df_gee,
         id      = animal_id,
         waves   = trial_order,
-        family  = stats::quasibinomial(link = "logit"),
+        family  = stats::binomial(link = "logit"),
         corstr  = "ar1"
       ),
       error = function(e) {
@@ -605,7 +627,7 @@ fit_stage4_robust_inference <- function(df_qc, best_mod, design_mode,
         tryCatch(
           geepack::geeglm(
             formula = f_gee, data = df_gee, id = animal_id,
-            family = stats::quasibinomial(link = "logit"), corstr = "exchangeable"
+            family = stats::binomial(link = "logit"), corstr = "exchangeable"
           ),
           error = function(e2) NULL
         )
@@ -766,7 +788,9 @@ run_cue_modeling_pipeline <- function(trials_df,
   )
 }
 
-if (sys.nframe() == 0) {
+# (sys.nframe() == 0 is FALSE under RStudio's Source button, so use a flag that
+# R/vr_multiverse.R sets when it only wants the functions.)
+if (!isTRUE(get0("vr_sourcing_helpers", envir = globalenv()))) {
   if (!file.exists(input_rds)) {
     stop("Extracted trials RDS not found: ", input_rds,
          "\nRun R/vr_extract_trials.R first.")

@@ -23,7 +23,12 @@ library(tidyverse)
 library(glmmTMB)
 library(lme4)
 
-source("R/vr_model_cues.R")
+# Load helper functions only (the flag stops vr_model_cues.R running its own
+# pipeline; it is removed again even if sourcing fails).
+.vr_flag_preset <- isTRUE(get0("vr_sourcing_helpers", envir = globalenv()))
+assign("vr_sourcing_helpers", TRUE, envir = globalenv())
+tryCatch(source("R/vr_model_cues.R"),
+         finally = if (!.vr_flag_preset) rm("vr_sourcing_helpers", envir = globalenv()))
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
@@ -31,6 +36,12 @@ input_rds       <- "cache/vr_trials_summary.rds"
 multiverse_rds  <- "cache/vr_multiverse_results.rds"
 multiverse_csv  <- "cache/vr_multiverse_results.csv"
 plot_dir        <- "cache/vr_plots"
+
+# Code binary cues as -0.5 / +0.5 so that, in the factorial model, each cue
+# coefficient is its effect averaged over the other cues (and each interaction
+# coefficient is the difference-in-differences). With 0/1 treatment coding,
+# `landscape` would only be the landscape effect when stars = milkyway = 0.
+effect_code_cues <- TRUE
 
 # Defensible analytical decision grid (edit to expand or narrow)
 spec_grid <- tidyr::crossing(
@@ -48,6 +59,19 @@ spec_grid <- tidyr::crossing(
     "fe_within"
   )
 )
+
+# Model classes that need an optional package. Drop them (loudly) if it is
+# missing, rather than silently producing no estimates for that class.
+optional_pkgs <- c(lmm_logit_cr2 = "clubSandwich", gee_ar1 = "geepack", fe_within = "fixest")
+missing_pkgs  <- optional_pkgs[!vapply(optional_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs) > 0) {
+  warning("Dropping model classes whose packages are not installed: ",
+          paste0(names(missing_pkgs), " (", missing_pkgs, ")", collapse = ", "),
+          "\n  Install with: install.packages(c(",
+          paste0('"', unique(missing_pkgs), '"', collapse = ", "), "))",
+          call. = FALSE)
+  spec_grid <- spec_grid |> filter(!model_class %in% names(missing_pkgs))
+}
 
 # Identify the primary (pre-registered) specification to highlight on curves
 is_primary_spec <- function(df) {
@@ -72,99 +96,91 @@ extract_cue_terms <- function(coef_tbl, design_mode) {
     filter(grepl(pat, term))
 }
 
+# Tidy conditional-model coefficients from a glmmTMB fit. Returns NULL unless
+# the optimiser converged AND the Hessian is positive-definite (otherwise SEs
+# are NaN and the spec would be miscounted as "uncertain").
+tidy_glmmTMB_cond <- function(mod) {
+  if (is.null(mod) || mod$fit$convergence != 0 || !isTRUE(mod$sdr$pdHess)) return(NULL)
+  co <- summary(mod)$coefficients$cond
+  tibble(
+    term     = rownames(co),
+    estimate = co[, "Estimate"],
+    se       = co[, "Std. Error"],
+    p_value  = co[, "Pr(>|z|)"],
+    estimand = "conditional"
+  )
+}
+
 fit_one_specification <- function(df_qc, model_class, tod_spec) {
   cue_info <- build_cue_rhs(df_qc)
   cov_rhs  <- build_covariate_rhs(df_qc, mundlak = (tod_spec == "mundlak"))
   re_rhs   <- build_base_re_rhs(df_qc)
+  beta_fam <- glmmTMB::beta_family(link = "logit")
+  fixed    <- paste0(cue_info$rhs, " + ", cov_rhs)
 
   res <- NULL
 
   if (model_class == "beta_glmm_ri") {
-    f <- stats::as.formula(paste0("y_beta ~ ", cue_info$rhs, " + ", cov_rhs, " + ", re_rhs))
-    mod <- safe_glmmTMB(f, data = df_qc, family = glmmTMB::beta_family(link = "logit"),
-                        label = "mv_beta_ri")
-    if (!is.null(mod) && mod$fit$convergence == 0) {
-      co <- summary(mod)$coefficients$cond
-      res <- tibble(
-        term      = rownames(co),
-        estimate  = co[, "Estimate"],
-        se        = co[, "Std. Error"],
-        p_value   = co[, "Pr(>|z|)"],
-        estimand  = "conditional"
-      )
-    }
+    f   <- stats::as.formula(paste0("y_beta ~ ", fixed, " + ", re_rhs))
+    mod <- safe_glmmTMB(f, data = df_qc, family = beta_fam, label = "mv_beta_ri")
+    res <- tidy_glmmTMB_cond(mod)
+
   } else if (model_class == "beta_glmm_disp") {
-    f <- stats::as.formula(paste0("y_beta ~ ", cue_info$rhs, " + ", cov_rhs, " + ", re_rhs))
+    f      <- stats::as.formula(paste0("y_beta ~ ", fixed, " + ", re_rhs))
     disp_f <- stats::as.formula(paste0("~ ", cue_info$rhs))
-    mod <- safe_glmmTMB(f, data = df_qc, family = glmmTMB::beta_family(link = "logit"),
-                        dispformula = disp_f, label = "mv_beta_disp")
-    if (!is.null(mod) && mod$fit$convergence == 0) {
-      co <- summary(mod)$coefficients$cond
-      res <- tibble(
-        term      = rownames(co),
-        estimate  = co[, "Estimate"],
-        se        = co[, "Std. Error"],
-        p_value   = co[, "Pr(>|z|)"],
-        estimand  = "conditional"
-      )
-    }
+    mod    <- safe_glmmTMB(f, data = df_qc, family = beta_fam,
+                           dispformula = disp_f, label = "mv_beta_disp")
+    res    <- tidy_glmmTMB_cond(mod)
+
   } else if (model_class == "beta_glmm_ar1") {
+    # The AR(1) process is per session, so drop the session random intercept
+    # (a constant session offset is nearly confounded with a high-rho AR1 and
+    # drives rho -> 1 / singular fits). Animal intercept stays.
+    re_ar1 <- gsub("(1 | animal_id / session_id)", "(1 | animal_id)", re_rhs, fixed = TRUE)
     f <- stats::as.formula(paste0(
-      "y_beta ~ ", cue_info$rhs, " + ", cov_rhs, " + ", re_rhs,
-      " + ar1(trial_fac + 0 | session_id)"
+      "y_beta ~ ", fixed, " + ", re_ar1, " + ar1(trial_fac + 0 | session_id)"
     ))
-    mod <- safe_glmmTMB(f, data = df_qc, family = glmmTMB::beta_family(link = "logit"),
-                        label = "mv_beta_ar1")
-    if (!is.null(mod) && mod$fit$convergence == 0) {
-      co <- summary(mod)$coefficients$cond
-      res <- tibble(
-        term      = rownames(co),
-        estimate  = co[, "Estimate"],
-        se        = co[, "Std. Error"],
-        p_value   = co[, "Pr(>|z|)"],
-        estimand  = "conditional"
-      )
-    }
+    mod <- safe_glmmTMB(f, data = df_qc, family = beta_fam, label = "mv_beta_ar1")
+    res <- tidy_glmmTMB_cond(mod)
+
   } else if (model_class == "lmm_logit_cr2") {
-    f <- stats::as.formula(paste0("y_logit ~ ", cue_info$rhs, " + ", cov_rhs, " + ", re_rhs))
+    # clubSandwich's lmerMod method needs strictly nested random effects, so
+    # crossed terms (experiment date, VR rig) are dropped for this class; the
+    # CR2 cluster-robust SEs by animal cover remaining dependence.
+    re_nested <- gsub(" \\+ \\(1 \\| (experiment_date|vr)\\)", "", re_rhs)
+    f   <- stats::as.formula(paste0("y_logit ~ ", fixed, " + ", re_nested))
     mod <- tryCatch(suppressWarnings(lme4::lmer(f, data = df_qc, REML = TRUE)),
-                    error = function(e) NULL)
+                    error = function(e) { message("  [fail] mv_lmm: ", conditionMessage(e)); NULL })
     if (!is.null(mod)) {
-      if (requireNamespace("clubSandwich", quietly = TRUE)) {
-        ct <- tryCatch(
-          clubSandwich::coef_test(mod, vcov = "CR2", cluster = df_qc$animal_id),
-          error = function(e) NULL
-        )
-        if (!is.null(ct)) {
-          res <- tibble(
-            term     = rownames(ct),
-            estimate = ct$beta,
-            se       = ct$SE,
-            p_value  = ct$p_Satt,
-            estimand = "conditional (CR2 RVE)"
-          )
-        }
-      } else {
-        co <- summary(mod)$coefficients
-        z  <- co[, "Estimate"] / co[, "Std. Error"]
+      ct <- tryCatch(
+        # Cluster vector taken from the model frame so it matches rows lmer kept
+        clubSandwich::coef_test(mod, vcov = "CR2", cluster = mod@frame$animal_id,
+                                test = "Satterthwaite"),
+        error = function(e) { message("  [fail] mv_lmm CR2: ", conditionMessage(e)); NULL }
+      )
+      if (!is.null(ct)) {
         res <- tibble(
-          term     = rownames(co),
-          estimate = co[, "Estimate"],
-          se       = co[, "Std. Error"],
-          p_value  = 2 * stats::pnorm(-abs(z)),
-          estimand = "conditional (LMM)"
+          term     = if ("Coef" %in% names(ct)) as.character(ct$Coef) else rownames(ct),
+          estimate = ct$beta,
+          se       = ct$SE,
+          p_value  = ct$p_Satt,
+          estimand = "conditional (CR2 RVE)"
         )
       }
     }
-  } else if (model_class == "gee_ar1" && requireNamespace("geepack", quietly = TRUE)) {
+
+  } else if (model_class == "gee_ar1") {
     df_gee <- df_qc |> arrange(animal_id, trial_order)
-    f <- stats::as.formula(paste0("y_beta ~ ", cue_info$rhs, " + ", cov_rhs))
+    f <- stats::as.formula(paste0("y_beta ~ ", fixed))
     mod <- tryCatch(
+      # binomial variance on a proportion = quasi-likelihood; geeglm estimates
+      # the scale parameter, so this is equivalent to quasibinomial (which
+      # geepack does not accept as a family name).
       suppressWarnings(geepack::geeglm(
         formula = f, data = df_gee, id = animal_id, waves = trial_order,
-        family = stats::quasibinomial(link = "logit"), corstr = "ar1"
+        family = stats::binomial(link = "logit"), corstr = "ar1"
       )),
-      error = function(e) NULL
+      error = function(e) { message("  [fail] mv_gee: ", conditionMessage(e)); NULL }
     )
     if (!is.null(mod)) {
       co <- summary(mod)$coefficients
@@ -176,16 +192,19 @@ fit_one_specification <- function(df_qc, model_class, tod_spec) {
         estimand = "marginal (GEE)"
       )
     }
-  } else if (model_class == "fe_within" && requireNamespace("fixest", quietly = TRUE)) {
-    f <- stats::as.formula(paste0(
-      "y_logit ~ ", cue_info$rhs, " + trial_order_z + I(trial_order_z^2) | animal_id"
-    ))
+
+  } else if (model_class == "fe_within") {
+    # Use the same covariates as the other classes so tod_spec actually changes
+    # this model (previously both tod_spec values gave identical duplicate
+    # specs). Time-invariant covariates (e.g. sex) are dropped by fixest as
+    # collinear with the animal fixed effect.
+    f <- stats::as.formula(paste0("y_logit ~ ", fixed, " | animal_id"))
     mod <- tryCatch(
-      suppressWarnings(fixest::feols(f, data = df_qc, cluster = ~animal_id)),
-      error = function(e) NULL
+      suppressMessages(suppressWarnings(fixest::feols(f, data = df_qc, cluster = ~animal_id))),
+      error = function(e) { message("  [fail] mv_fe: ", conditionMessage(e)); NULL }
     )
     if (!is.null(mod)) {
-      co <- summary(mod)$coeftable
+      co <- fixest::coeftable(mod)
       res <- tibble(
         term     = rownames(co),
         estimate = co[, 1],
@@ -221,7 +240,11 @@ run_multiverse <- function(trials_df, grid = spec_grid) {
   for (i in seq_len(nrow(data_slices))) {
     s <- data_slices[i, ]
     resp_col <- paste0(s$metric, "_b", s$burn_in_sec)
-    if (!resp_col %in% names(trials_df)) next
+    if (!resp_col %in% names(trials_df)) {
+      warning("Response column ", resp_col, " not in trials data; skipping that slice.",
+              call. = FALSE)
+      next
+    }
     key <- paste(s$min_prop_flying, s$max_flight_stops, s$burn_in_sec, s$metric, sep = "|")
     prepped <- prepare_cue_data(
       trials_df,
@@ -229,7 +252,23 @@ run_multiverse <- function(trials_df, grid = spec_grid) {
       min_fly      = s$min_prop_flying,
       max_stops    = s$max_flight_stops
     )
-    slice_cache[[key]] <- prepped$qc_trials
+    df_qc <- prepped$qc_trials
+    if (effect_code_cues) {
+      df_qc <- df_qc |>
+        mutate(across(any_of(c("landscape", "stars", "milkyway")), \(x) as.numeric(x) - 0.5))
+    }
+    slice_cache[[key]] <- df_qc
+  }
+  if (length(slice_cache) == 0) stop("No data slices could be prepared.")
+  first_slice <- slice_cache[[1L]]
+  first_mode  <- build_cue_rhs(first_slice)$mode
+  message("  Design mode: ", first_mode,
+          " | e.g. first slice: ", nrow(first_slice), " QC trials, ",
+          dplyr::n_distinct(first_slice$animal_id), " animals, ",
+          dplyr::n_distinct(first_slice$condition), " conditions")
+  if (first_mode == "condition" && dplyr::n_distinct(first_slice$condition) < 2L) {
+    stop("Only one cue condition survives (", unique(first_slice$condition), "). ",
+         "The cue mapping in the trials RDS is probably stale: re-run R/vr_extract_trials.R.")
   }
 
   results <- vector("list", nrow(grid))
@@ -261,18 +300,22 @@ run_multiverse <- function(trials_df, grid = spec_grid) {
   }
 
   mv <- bind_rows(results)
-  if (nrow(mv) > 0) {
-    mv <- mv |>
-      mutate(
-        is_primary = is_primary_spec(pick(everything())),
-        sig_dir = case_when(
-          p_value < 0.05 & estimate > 0 ~ "Positive (p < 0.05)",
-          p_value < 0.05 & estimate < 0 ~ "Negative (p < 0.05)",
-          TRUE                          ~ "Uncertain (p >= 0.05)"
-        )
-      )
+  if (nrow(mv) == 0) {
+    stop("No specification produced estimates (all skipped or failed). ",
+         "Check the [fail]/[warn] messages above.")
   }
-  mv
+  n_ok <- mv |> distinct(spec_id, model_class) |> dplyr::count(model_class, name = "n_specs_ok")
+  message("Specifications with estimates, by model class:")
+  print(n_ok)
+  mv |>
+    mutate(
+      is_primary = is_primary_spec(pick(everything())),
+      sig_dir = case_when(
+        p_value < 0.05 & estimate > 0 ~ "Positive (p < 0.05)",
+        p_value < 0.05 & estimate < 0 ~ "Negative (p < 0.05)",
+        TRUE                          ~ "Uncertain (p >= 0.05)"
+      )
+    )
 }
 
 # ── Summary & Specification Curve Plot (Simonsohn et al. 2020) ────────────────
@@ -379,7 +422,9 @@ plot_specification_curve <- function(mv, focal_term) {
 
 # ── Execute when run directly ─────────────────────────────────────────────────
 
-if (sys.nframe() == 0) {
+# (Previously guarded by sys.nframe() == 0, which is FALSE under RStudio's
+# Source button, so nothing below ran.)
+if (!isTRUE(get0("vr_sourcing_helpers", envir = globalenv()))) {
   if (!file.exists(input_rds)) {
     stop("Extracted trials RDS not found: ", input_rds,
          "\nRun R/vr_extract_trials.R first.")

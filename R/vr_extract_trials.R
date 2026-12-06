@@ -64,16 +64,20 @@ ld_night_end_hour   <- 6
 # estimate non-circular individual bearing-maintenance motivation.
 cue_lookup_table <- tibble::tribble(
   ~config_basename,              ~condition,      ~landscape, ~stars, ~milkyway, ~is_baseline,
-  "choice_LSM_agl1000.json",     "L+S+M",         1L,         1L,     1L,        TRUE,
-  "choice_LS__agl1000.json",     "L+S",           1L,         1L,     0L,        FALSE,
-  "choice_L_M_agl1000.json",     "L+M",           1L,         0L,     1L,        FALSE,
-  "choice_L___agl1000.json",     "L_only",        1L,         0L,     0L,        FALSE,
-  "choice__SM_agl1000.json",     "S+M",           0L,         1L,     1L,        FALSE,
-  "choice__S__agl1000.json",     "S_only",        0L,         1L,     0L,        FALSE,
-  "choice___M_agl1000.json",     "M_only",        0L,         0L,     1L,        FALSE,
-  "choice_____agl1000.json",     "None",          0L,         0L,     0L,        FALSE,
+  "choice_LSM.json",             "L+S+M",         1L,         1L,     1L,        TRUE,
+  "choice_LS_.json",             "L+S",           1L,         1L,     0L,        FALSE,
+  "choice_L_M.json",             "L+M",           1L,         0L,     1L,        FALSE,
+  "choice_L__.json",             "L_only",        1L,         0L,     0L,        FALSE,
+  "choice__SM.json",             "S+M",           0L,         1L,     1L,        FALSE,
+  "choice__S_.json",             "S_only",        0L,         1L,     0L,        FALSE,
+  "choice___M.json",             "M_only",        0L,         0L,     1L,        FALSE,
+  "choice____.json",             "None",          0L,         0L,     0L,        FALSE,
   "01-night-sky.json",           "NightSky_Full", 1L,         1L,     1L,        TRUE
 )
+# Configs not listed (e.g. choice_LSM-autotrim.json) fall back to the
+# `choice_<L|_><S|_><M|_>` filename pattern in map_stimulus_cues(); altitude
+# night-sky configs (01-night-sky-10m/100m/1000m, night-sky-*) stay unmapped
+# (NA cues) and are excluded from the cue models.
 
 # ── Circular & helper functions ───────────────────────────────────────────────
 
@@ -337,7 +341,8 @@ map_stimulus_cues <- function(config_file, lookup = cue_lookup_table) {
     for (i in unmapped_idx) {
       k <- mapped$key[i]
       # Pattern like choice_lsm_..., choice__sm_..., choice_____...
-      m <- stringr::str_match(k, "choice_([l_])([s_])([m_])_")
+      # Terminator may be "_", ".", "-" (e.g. choice_lsm.json, choice_lsm-autotrim.json)
+      m <- stringr::str_match(k, "choice_([l_])([s_])([m_])(?:[_.-]|$)")
       if (!is.na(m[1, 1])) {
         L <- as.integer(m[1, 2] == "l")
         S <- as.integer(m[1, 3] == "s")
@@ -919,7 +924,9 @@ build_vr_trial_dataset <- function(root_dir = vr_data_dir,
 
 # ── 4. Run extraction when sourced/executed directly ──────────────────────────
 
-if (sys.nframe() == 0) {
+# (sys.nframe() == 0 is FALSE under RStudio's Source button, so use a flag that
+# other scripts set when they only want the functions.)
+if (!isTRUE(get0("vr_sourcing_helpers", envir = globalenv()))) {
   dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
   trials_df <- build_vr_trial_dataset(vr_data_dir)
 

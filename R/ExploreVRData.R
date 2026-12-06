@@ -59,7 +59,7 @@ scale_colour_heading <- function(name = "Heading") {
 df <- data.table::fread(vr_file) |>
   as_tibble() |>
   mutate(heading = GameObjectRotY %% 360)  # wrap to 0-360
-
+df$GameObjectRotY |> summary()
 message("Loaded ", nrow(df), " frames, ",
         n_distinct(df$CurrentStep, df$CurrentTrial), " step x trial combinations")
 
