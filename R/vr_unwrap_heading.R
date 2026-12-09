@@ -15,11 +15,12 @@
 #           increasing clockwise.
 #   - Full workflow: read-only data audit & angle convention verification, raw
 #     circular plots, prior predictive checks, CmdStan fits cached to
-#     `cache/vr_unwrap_*.rds`, strict circular/linear convergence gates
-#     (0 divergences, R-hat < 1.01, bulk & tail ESS >= 400), posterior
-#     predictive checks (condition & animal), PSIS-LOO comparisons (interactions,
-#     random slopes, time-of-day, start-heading pull, axiality), sensitivity
-#     checks (QC75, no-QC, burn-ins 0/10/15 s), and biological-scale contrasts.
+#     `cache/vr_unwrap_*.rds`, strict harmonic circular & linear convergence
+#     gates (0 divergences, circular_rhat < 1.01, circular bulk/tail ESS >= 400
+#     across all fixed, SD, and group-level r_animal_id/r_session_id params),
+#     posterior predictive checks, trial-level PSIS-LOO & nested individual-level
+#     PSIS-LOIO cross-validation (vs no-cue baselines, overall & treatment-
+#     stratified paired pointwise ELPD), sensitivity checks, and contrasts.
 #
 # Usage (from repository root DeathsheadMigration/):
 #   Rscript R/vr_unwrap_heading.R
@@ -57,9 +58,10 @@ ADAPT_DELTA     <- 0.90
 N_PRIOR_SIM     <- 400L
 N_PPC_DRAWS     <- 400L
 
-FORCE_REFIT     <- FALSE   # TRUE overwrites cached cache/vr_unwrap_*.rds fits
-RUN_SENSITIVITY <- TRUE    # TRUE fits QC75, no-QC, and 0/10/15 s burn-in models
-VERIFY_RAW_CSV  <- TRUE    # TRUE checks GameObjectRotY vs atan2(dx, dz) if raw dir exists
+FORCE_REFIT             <- FALSE   # TRUE overwrites cached cache/vr_unwrap_*.rds fits
+RUN_SENSITIVITY         <- TRUE    # TRUE fits QC75, no-QC, and 0/10/15 s burn-in models
+RUN_COMPLETE_RSLOPE     <- TRUE    # TRUE fits/audits the v2 complete-design (n=22) random-slope suite
+VERIFY_RAW_CSV          <- TRUE    # TRUE checks GameObjectRotY vs atan2(dx, dz) if raw dir exists
 
 # Flight QC thresholds (matching R/vr_extract_trials.R defaults)
 MIN_PROP_FLYING  <- 0.90
@@ -131,13 +133,39 @@ rayleigh_p <- function(R, n) {
   pmin(pmax(p, 0), 1)
 }
 
-Rhat_unwrap <- function(x, method = "sine") {
-  if (method == "sine") {
+# Upgraded harmonic circular R-hat matching jgraving/unwrap PR #210
+# (checks both 1st and 2nd harmonics to catch mean shifts & antipodal modes)
+circular_rhat <- function(x) {
+  max(
+    posterior::rhat(sin(x)),
+    posterior::rhat(cos(x)),
+    posterior::rhat(sin(2 * x)),
+    posterior::rhat(cos(2 * x))
+  )
+}
+
+Rhat_unwrap <- function(x, method = "harmonic") {
+  if (method == "harmonic") {
+    circular_rhat(x)
+  } else if (method == "sine") {
     max(posterior::rhat(sin(x)), posterior::rhat(cos(x)))
   } else {
     mux <- circ_mean(as.numeric(x))
     posterior::rhat(mux + mod_circular(x - mux))
   }
+}
+
+# Golub-Welsch Gauss-Hermite nodes and log-weights for E[f(z)], z ~ Normal(0, 1)
+gauss_hermite_normal <- function(n_nodes) {
+  n <- as.integer(n_nodes)
+  if (n == 1L) return(list(z = 0, logw = 0))
+  J <- matrix(0, n, n)
+  off <- sqrt(seq_len(n - 1L))
+  J[cbind(seq_len(n - 1L), 2:n)] <- off
+  J[cbind(2:n, seq_len(n - 1L))] <- off
+  e <- eigen(J, symmetric = TRUE)
+  o <- order(e$values)
+  list(z = e$values[o], logw = log(e$vectors[1, o]^2))
 }
 
 hdi <- function(x, prob = 0.90) {
@@ -286,7 +314,8 @@ prepare_vr_cue_data <- function(raw_df,
                                 min_fly = MIN_PROP_FLYING,
                                 max_stops = MAX_FLIGHT_STOPS,
                                 min_dur = MIN_DURATION_SEC,
-                                apply_qc = TRUE) {
+                                apply_qc = TRUE,
+                                drop_na_angles = apply_qc) {
   # Original RDS is never modified; cues are derived directly from config_file
   # because the cached table's landscape/stars/milkyway columns are stale (NA).
   d <- raw_df |>
@@ -330,9 +359,9 @@ prepare_vr_cue_data <- function(raw_df,
     select(-m_mat)
 
   if (apply_qc) d <- d |> filter(pass_qc)
+  if (drop_na_angles) d <- d |> filter(is.finite(y_world), is.finite(start_rad))
 
   d |>
-    filter(is.finite(y_world), is.finite(start_rad)) |>
     mutate(
       animal_id     = factor(animal_id),
       session_id    = factor(session_id),
@@ -552,6 +581,21 @@ priors_B <-
   prior("normal(0, 0.5)", class = "b", dpar = "kappa") +
   prior("normal(0, 0.5)", class = "sd", dpar = "kappa")
 
+priors_B_base <-
+  set_prior("target += unwrap_von_mises_scalar_lpdf(b[1] | 0, 1e-6)", check = FALSE) +
+  set_prior("target += unwrap_von_mises_vect_lpdf(b[2:K] | 0, 2)", check = FALSE) +
+  prior("normal(0, 1.0)", class = "sd", dpar = "mu") +
+  prior("normal(log(exp(0.5) - 1), 1.0)", class = "b", dpar = "kappa", coef = "Intercept") +
+  prior("normal(0, 0.5)", class = "b", dpar = "kappa") +
+  prior("normal(0, 0.5)", class = "sd", dpar = "kappa")
+
+priors_A_base <-
+  set_prior("target += unwrap_von_mises_scalar_lpdf(b[1] | 0, 1e-6)", check = FALSE) +
+  prior("normal(0, 1.5)", class = "sd", dpar = "mu") +
+  prior("normal(log(exp(0.5) - 1), 1.0)", class = "b", dpar = "kappa", coef = "Intercept") +
+  prior("normal(0, 0.5)", class = "b", dpar = "kappa") +
+  prior("normal(0, 0.5)", class = "sd", dpar = "kappa")
+
 priors_A_simp <-
   set_prior("target += unwrap_von_mises_scalar_lpdf(b[1] | 0, 1e-6)", check = FALSE) +
   prior("normal(0, 1.5)", class = "sd", dpar = "mu") +
@@ -693,20 +737,23 @@ fit_or_load_brm <- function(name, form, df, y_col, priors,
   fit
 }
 
-# Strict gate checker preserving true (n_iter x n_chains) array dimensions
-check_gates <- function(fit, label, circ_regex = "^b_(?!kappa_)") {
+# Strict gate checker preserving true (n_iter x n_chains) matrix dimensions
+# via posterior::extract_variable_matrix(), auditing ALL fixed effects (b_*),
+# hierarchical SDs (sd_*), and group-level random effects (r_animal_id,
+# r_session_id) with harmonic circular_rhat + circular bulk/tail ESS on all
+# angular parameters (matching jgraving/unwrap PR #210).
+check_gates <- function(fit, label) {
   np <- brms::nuts_params(fit)
   n_div  <- sum(np$Value[np$Parameter == "divergent__"])
   max_td <- max(np$Value[np$Parameter == "treedepth__"])
   da     <- posterior::as_draws_array(fit)
-  n_iter <- dim(da)[1]; n_ch <- dim(da)[2]
   avail  <- posterior::variables(da)
-  params <- avail[grepl("^(b_|sd_)", avail)]
-  circ_params <- params[grepl(circ_regex, params, perl = TRUE)]
+  params <- avail[grepl("^(b_|sd_|r_animal_id|r_session_id)", avail)]
+  is_circ <- grepl("^b_(?!kappa_)", params, perl = TRUE) |
+             grepl("^r_animal_id\\[.*,Intercept\\]$", params)
 
-  tbl <- purrr::map_dfr(params, function(p) {
-    x <- matrix(as.numeric(da[, , p]), nrow = n_iter, ncol = n_ch)
-    angular <- p %in% circ_params
+  tbl <- purrr::map2_dfr(params, is_circ, function(p, angular) {
+    x <- posterior::extract_variable_matrix(da, p)
     z <- if (angular) mod_circular(x - circ_mean(x)) else x
     tibble(
       model     = label,
@@ -714,7 +761,7 @@ check_gates <- function(fit, label, circ_regex = "^b_(?!kappa_)") {
       angular   = angular,
       mean      = if (angular) circ_mean(x) else mean(x),
       sd        = if (angular) circ_sd(x) else sd(as.numeric(x)),
-      rhat      = if (angular) Rhat_unwrap(x, method = "sine") else posterior::rhat(x),
+      rhat      = if (angular) circular_rhat(x) else posterior::rhat(x),
       ess_bulk  = posterior::ess_bulk(z),
       ess_tail  = posterior::ess_tail(z)
     )
@@ -722,14 +769,19 @@ check_gates <- function(fit, label, circ_regex = "^b_(?!kappa_)") {
   bad <- tbl |> filter(!is.finite(rhat) | rhat >= 1.01 |
                        !is.finite(ess_bulk) | ess_bulk < 400 |
                        !is.finite(ess_tail) | ess_tail < 400)
+  circ_tbl <- tbl |> filter(angular)
   pass <- (n_div == 0L && nrow(bad) == 0L)
-  message(sprintf("[%s] Div=%d | MaxTD=%d | Failed=%d/%d | WorstRhat=%.4f | MinBulk=%.1f | MinTail=%.1f | PASS=%s",
-                  label, n_div, max_td, nrow(bad), nrow(tbl),
+  message(sprintf("[%s] Div=%d | MaxTD=%d | Failed=%d/%d (%d circ) | CircRhat=%.4f (B=%.0f, T=%.0f) | WorstRhat=%.4f | MinBulk=%.1f | MinTail=%.1f | PASS=%s",
+                  label, n_div, max_td, nrow(bad), nrow(tbl), nrow(circ_tbl),
+                  max(circ_tbl$rhat), min(circ_tbl$ess_bulk), min(circ_tbl$ess_tail),
                   max(tbl$rhat), min(tbl$ess_bulk), min(tbl$ess_tail), pass))
   list(
     summary = tibble(
       model = label, divergences = n_div, max_treedepth = max_td,
-      n_params = nrow(tbl), n_failed = nrow(bad),
+      n_params = nrow(tbl), n_circ = nrow(circ_tbl), n_failed = nrow(bad),
+      worst_circ_rhat = round(max(circ_tbl$rhat), 4),
+      min_circ_ess_bulk = round(min(circ_tbl$ess_bulk), 1),
+      min_circ_ess_tail = round(min(circ_tbl$ess_tail), 1),
       worst_rhat = round(max(tbl$rhat), 4),
       min_ess_bulk = round(min(tbl$ess_bulk), 1),
       min_ess_tail = round(min(tbl$ess_tail), 1),
@@ -746,6 +798,218 @@ loo_or_load <- function(fit, name) {
   l <- loo(fit)
   saveRDS(l, rds_path)
   l
+}
+
+# Nested approximate PSIS Leave-One-Individual-Out (LOIO) CV
+# Extends jgraving/unwrap::loo_group_marginal (PR #212) to integrate out animal
+# direction b_i ~ N(0, sd_b), animal concentration a_i ~ N(0, sd_a), and nested
+# session concentration u_s ~ N(0, sd_u) via OpenMP-parallel Gauss-Hermite
+# quadrature, returning both full-animal and condition-stratified LOIO scores.
+compile_loio_cpp <- function() {
+  if (exists("group_marginal_ll_nested_omp", mode = "function")) return(invisible(NULL))
+  cpp_code <- '
+  // [[Rcpp::plugins(openmp)]]
+  #include <Rcpp.h>
+  #include <cmath>
+  #include <vector>
+  #include <algorithm>
+  #ifdef _OPENMP
+  #include <omp.h>
+  #endif
+  using namespace Rcpp;
+  inline double softplus_d(double x) {
+    return (x > 0.0) ? (x + std::log1p(std::exp(-x))) : std::log1p(std::exp(x));
+  }
+  inline double log_i0_d(double x) {
+    double ax = std::fabs(x);
+    if (ax <= 3.75) {
+      double y = (ax / 3.75); y *= y;
+      double p = 1.0 + y * (3.5156229 + y * (3.0899424 + y * (1.2067492 +
+                 y * (0.2659732 + y * (0.0360768 + y * 0.0045813)))));
+      return std::log(p);
+    } else {
+      double y = 3.75 / ax;
+      double p = 0.39894228 + y * (0.01328592 + y * (0.00225319 + y * (-0.00157565 +
+                 y * (0.00916281 + y * (-0.02057706 + y * (0.02635537 +
+                 y * (-0.01647633 + y * 0.00392377)))))));
+      return ax - 0.5 * std::log(ax) + std::log(p);
+    }
+  }
+  // [[Rcpp::export]]
+  List group_marginal_ll_nested_omp(
+      const NumericVector& y, const IntegerVector& sess_code,
+      const IntegerVector& sess_anim, const IntegerVector& cond_code,
+      int G, int C, const NumericMatrix& mu, const NumericMatrix& eta,
+      const NumericVector& sd_b, const NumericVector& sd_a, const NumericVector& sd_u,
+      const NumericVector& zb, const NumericVector& lwb,
+      const NumericVector& za, const NumericVector& lwa,
+      const NumericVector& zu, const NumericVector& lwu, bool do_cond = true) {
+    const int S = mu.nrow(), N = y.size(), K = sess_anim.size();
+    const int nb = zb.size(), na = za.size(), nu = zu.size();
+    const double LOG_2PI = std::log(2.0 * M_PI);
+    std::vector<double> y_v(y.begin(), y.end());
+    std::vector<int> cond_v(cond_code.begin(), cond_code.end());
+    std::vector<double> sdb_v(sd_b.begin(), sd_b.end()), sda_v(sd_a.begin(), sd_a.end()), sdu_v(sd_u.begin(), sd_u.end());
+    std::vector<double> zb_v(zb.begin(), zb.end()), lwb_v(lwb.begin(), lwb.end());
+    std::vector<double> za_v(za.begin(), za.end()), lwa_v(lwa.begin(), lwa.end());
+    std::vector<double> zu_v(zu.begin(), zu.end()), lwu_v(lwu.begin(), lwu.end());
+    const double* mu_ptr = mu.begin(); const double* eta_ptr = eta.begin();
+    std::vector<std::vector<int>> sess_trials(K), anim_sess(G);
+    for (int i = 0; i < N; ++i) sess_trials[sess_code[i]].push_back(i);
+    std::vector<std::vector<int>> sess_cond_cnt(K, std::vector<int>(C, 0));
+    std::vector<std::vector<int>> anim_has_cond(G, std::vector<int>(C, 0));
+    for (int k = 0; k < K; ++k) {
+      if (!sess_trials[k].empty()) {
+        int g = sess_anim[k]; anim_sess[g].push_back(k);
+        for (int idx : sess_trials[k]) { int c = cond_v[idx]; sess_cond_cnt[k][c]++; anim_has_cond[g][c] = 1; }
+      }
+    }
+    NumericMatrix out_full(S, G), out_cond(S, do_cond ? (G * C) : 1);
+    std::fill(out_full.begin(), out_full.end(), NA_REAL);
+    std::fill(out_cond.begin(), out_cond.end(), NA_REAL);
+    double* full_ptr = out_full.begin(); double* cond_ptr = out_cond.begin();
+    #pragma omp parallel
+    {
+      std::vector<double> cos_b(nb), sin_b(nb), norm_u(nu), C_u(nu), Sn_u(nu);
+      std::vector<double> norm_uc(C * nu), C_uc(C * nu), Sn_uc(C * nu);
+      std::vector<double> acc_ba(nb * na), acc_bac(C * nb * na), tmp_u(nu);
+      std::vector<double> cr_buf, sr_buf, eta_buf; std::vector<int> c_buf;
+      #pragma omp for schedule(static)
+      for (int s = 0; s < S; ++s) {
+        const double sdb = sdb_v[s], sda = sda_v[s], sdu = sdu_v[s];
+        for (int j = 0; j < nb; ++j) { double b = sdb * zb_v[j]; cos_b[j] = std::cos(b); sin_b[j] = std::sin(b); }
+        for (int g = 0; g < G; ++g) {
+          const auto& s_list = anim_sess[g]; if (s_list.empty()) continue;
+          std::fill(acc_ba.begin(), acc_ba.end(), 0.0);
+          if (do_cond) std::fill(acc_bac.begin(), acc_bac.end(), 0.0);
+          for (int sid : s_list) {
+            const auto& trs = sess_trials[sid]; const int nt = (int)trs.size();
+            cr_buf.resize(nt); sr_buf.resize(nt); eta_buf.resize(nt); c_buf.resize(nt);
+            for (int t = 0; t < nt; ++t) {
+              int idx = trs[t]; double r = y_v[idx] - mu_ptr[s + (size_t)idx * S];
+              cr_buf[t] = std::cos(r); sr_buf[t] = std::sin(r); eta_buf[t] = eta_ptr[s + (size_t)idx * S]; c_buf[t] = cond_v[idx];
+            }
+            const double c2pi = nt * LOG_2PI;
+            for (int q = 0; q < na; ++q) {
+              const double aq = sda * za_v[q];
+              if (do_cond) {
+                for (int c = 0; c < C; ++c) {
+                  double c2pi_c = sess_cond_cnt[sid][c] * LOG_2PI;
+                  for (int r = 0; r < nu; ++r) { norm_uc[c * nu + r] = -c2pi_c; C_uc[c * nu + r] = 0.0; Sn_uc[c * nu + r] = 0.0; }
+                }
+              }
+              for (int r = 0; r < nu; ++r) {
+                const double shift = aq + sdu * zu_v[r]; double nrm = -c2pi, cc = 0.0, ss = 0.0;
+                for (int t = 0; t < nt; ++t) {
+                  double k = softplus_d(eta_buf[t] + shift), li0 = log_i0_d(k), kc = k * cr_buf[t], ks = k * sr_buf[t];
+                  nrm -= li0; cc += kc; ss += ks;
+                  if (do_cond) { int off = c_buf[t] * nu + r; norm_uc[off] -= li0; C_uc[off] += kc; Sn_uc[off] += ks; }
+                }
+                norm_u[r] = nrm; C_u[r] = cc; Sn_u[r] = ss;
+              }
+              for (int j = 0; j < nb; ++j) {
+                double cb = cos_b[j], sb = sin_b[j], mx = -1e300;
+                for (int r = 0; r < nu; ++r) { double val = norm_u[r] + C_u[r] * cb + Sn_u[r] * sb + lwu_v[r]; tmp_u[r] = val; if (val > mx) mx = val; }
+                double sum_e = 0.0; for (int r = 0; r < nu; ++r) sum_e += std::exp(tmp_u[r] - mx);
+                acc_ba[j * na + q] += mx + std::log(sum_e);
+              }
+              if (do_cond) {
+                for (int c = 0; c < C; ++c) {
+                  if (sess_cond_cnt[sid][c] == 0) continue;
+                  int coff = c * nu, aoff = c * (nb * na);
+                  for (int j = 0; j < nb; ++j) {
+                    double cb = cos_b[j], sb = sin_b[j], mx = -1e300;
+                    for (int r = 0; r < nu; ++r) { double val = norm_uc[coff + r] + C_uc[coff + r] * cb + Sn_uc[coff + r] * sb + lwu_v[r]; tmp_u[r] = val; if (val > mx) mx = val; }
+                    double sum_e = 0.0; for (int r = 0; r < nu; ++r) sum_e += std::exp(tmp_u[r] - mx);
+                    acc_bac[aoff + j * na + q] += mx + std::log(sum_e);
+                  }
+                }
+              }
+            }
+          }
+          double mx_ba = -1e300;
+          for (int j = 0; j < nb; ++j) for (int q = 0; q < na; ++q) { double val = acc_ba[j * na + q] + lwb_v[j] + lwa_v[q]; acc_ba[j * na + q] = val; if (val > mx_ba) mx_ba = val; }
+          double sum_ba = 0.0; for (int idx = 0; idx < nb * na; ++idx) sum_ba += std::exp(acc_ba[idx] - mx_ba);
+          full_ptr[s + (size_t)g * S] = mx_ba + std::log(sum_ba);
+          if (do_cond) {
+            for (int c = 0; c < C; ++c) {
+              if (!anim_has_cond[g][c]) continue;
+              int aoff = c * (nb * na); double mx_c = -1e300;
+              for (int j = 0; j < nb; ++j) for (int q = 0; q < na; ++q) { double val = acc_bac[aoff + j * na + q] + lwb_v[j] + lwa_v[q]; acc_bac[aoff + j * na + q] = val; if (val > mx_c) mx_c = val; }
+              double sum_c = 0.0; for (int idx = 0; idx < nb * na; ++idx) sum_c += std::exp(acc_bac[aoff + idx] - mx_c);
+              cond_ptr[s + (size_t)(c * G + g) * S] = mx_c + std::log(sum_c);
+            }
+          }
+        }
+      }
+    }
+    return List::create(_["ll_full"] = out_full, _["ll_cond"] = out_cond);
+  }'
+  Rcpp::sourceCpp(code = cpp_code)
+}
+
+compute_loio_fit <- function(fit, y_col, df_qc, label, n_b = 21L, n_a = 13L, n_u = 13L) {
+  compile_loio_cpp()
+  dat <- fit$data
+  y <- as.numeric(dat[[y_col]])
+  stopifnot(nrow(dat) == nrow(df_qc), identical(as.character(dat$animal_id), as.character(df_qc$animal_id)))
+  anim_labels <- sort(unique(as.character(dat$animal_id)))
+  sess_labels <- sort(unique(as.character(dat$session_id)))
+  anim_code <- match(as.character(dat$animal_id), anim_labels) - 1L
+  sess_code <- match(as.character(dat$session_id), sess_labels) - 1L
+  cond_code <- match(as.character(df_qc$condition), COND_LEVELS) - 1L
+  sess_anim <- anim_code[match(sess_labels, as.character(dat$session_id))]
+  gh_b <- gauss_hermite_normal(n_b); gh_a <- gauss_hermite_normal(n_a); gh_u <- gauss_hermite_normal(n_u)
+
+  mu  <- posterior_linpred(fit, dpar = "mu", re_formula = NA, transform = FALSE)
+  eta <- posterior_linpred(fit, dpar = "kappa", re_formula = NA, transform = FALSE)
+  draws <- posterior::as_draws_df(fit)
+  ll_res <- group_marginal_ll_nested_omp(
+    y = y, sess_code = as.integer(sess_code), sess_anim = as.integer(sess_anim),
+    cond_code = as.integer(cond_code), G = length(anim_labels), C = length(COND_LEVELS),
+    mu = mu, eta = eta,
+    sd_b = as.numeric(draws[["sd_animal_id__Intercept"]]),
+    sd_a = as.numeric(draws[["sd_animal_id__kappa_Intercept"]]),
+    sd_u = as.numeric(draws[["sd_session_id__kappa_Intercept"]]),
+    zb = gh_b$z, lwb = gh_b$logw, za = gh_a$z, lwa = gh_a$logw, zu = gh_u$z, lwu = gh_u$logw,
+    do_cond = TRUE
+  )
+  ll <- ll_res$ll_full; colnames(ll) <- anim_labels
+  r_eff <- loo::relative_eff(exp(ll), chain_id = as.integer(draws[[".chain"]]))
+  l_obj <- loo::loo(ll, r_eff = r_eff)
+  log_w <- weights(loo::psis(-ll, r_eff = r_eff), normalize = TRUE, log = TRUE)
+  elpd_i <- l_obj$pointwise[, "elpd_loo"]; names(elpd_i) <- anim_labels
+  pk <- l_obj$diagnostics$pareto_k; names(pk) <- anim_labels
+  G <- length(anim_labels)
+  elpd_ic <- matrix(NA_real_, nrow = G, ncol = length(COND_LEVELS), dimnames = list(anim_labels, COND_LEVELS))
+  for (ci in seq_along(COND_LEVELS)) {
+    for (gi in seq_len(G)) {
+      ll_cg <- ll_res$ll_cond[, (ci - 1L) * G + gi]
+      if (all(is.finite(ll_cg))) {
+        v <- log_w[, gi] + ll_cg; m <- max(v); elpd_ic[gi, ci] <- m + log(sum(exp(v - m)))
+      }
+    }
+  }
+  list(model = label, elpd_i = elpd_i, elpd_ic = elpd_ic, elpd = sum(elpd_i),
+       se = sqrt(G * stats::var(elpd_i)), pareto_k = pk, groups = anim_labels,
+       exact = rep(FALSE, G), threshold = 0.7, needs_refit = anim_labels[pk > 0.7],
+       log_lik = ll, loo = l_obj)
+}
+
+compare_group_loo <- function(results) {
+  best <- names(results)[which.max(vapply(results, function(r) r$elpd, 0))]
+  out <- purrr::map_dfr(names(results), function(nm) {
+    r <- results[[nm]]
+    stopifnot(identical(r$groups, results[[best]]$groups))
+    d <- r$elpd_i - results[[best]]$elpd_i
+    tibble(
+      model = nm, elpd_loio = r$elpd, se_loio = r$se, delta_elpd = sum(d),
+      se_delta = if (nm == best) 0 else sqrt(length(d) * stats::var(d)),
+      pareto_k_max = max(r$pareto_k), n_k_gt_07 = sum(r$pareto_k > r$threshold),
+      n_exact = sum(r$exact)
+    )
+  })
+  out |> arrange(desc(elpd_loio))
 }
 
 # ── 6. Posterior Predictive Checks & Posterior Contrasts ──────────────────────
@@ -964,10 +1228,20 @@ run_vr_unwrap_pipeline <- function() {
       tod_sin1 + tod_cos1 + (1 | animal_id) + (1 | session_id),
     family = unwrap_von_mises
   )
+  form_B_base <- bf(
+    y_ret ~ 0 + Intercept + vr_c + (1 | animal_id),
+    kappa ~ 0 + Intercept + trial_order_z + vr_c + (1 | animal_id) + (1 | session_id),
+    family = unwrap_von_mises
+  )
   form_A_simp <- bf(
     y_world ~ 0 + Intercept + (1 | animal_id),
     kappa ~ 0 + Intercept + landscape * stars * milkyway + trial_order_z + vr_c +
       (1 | animal_id) + (1 | session_id),
+    family = unwrap_von_mises
+  )
+  form_A_base <- bf(
+    y_world ~ 0 + Intercept + (1 | animal_id),
+    kappa ~ 0 + Intercept + trial_order_z + vr_c + (1 | animal_id) + (1 | session_id),
     family = unwrap_von_mises
   )
   form_A_axial <- bf(
@@ -977,36 +1251,47 @@ run_vr_unwrap_pipeline <- function() {
     family = unwrap_von_mises
   )
 
-  # Fit core model suite
+  # Fit core model suite (including no-treatment baselines at adapt_delta = 0.95)
   fit_B_full    <- fit_or_load_brm("B_full",      form_B_full,   df_qc, "y_ret",   priors_B,      ADAPT_DELTA, 0L)
   fit_B_main95  <- fit_or_load_brm("B_main_ad95", form_B_main,   df_qc, "y_ret",   priors_B,      0.95,        11L)
   fit_B_rslope  <- fit_or_load_brm("B_rslope",    form_B_rslope, df_qc, "y_ret",   priors_B,      ADAPT_DELTA, 40L)
   fit_B_tod     <- fit_or_load_brm("B_tod",       form_B_tod,    df_qc, "y_ret",   priors_B,      ADAPT_DELTA, 12L)
+  fit_B_base95  <- fit_or_load_brm("B_base_ad95", form_B_base,   df_qc, "y_ret",   priors_B_base, 0.95,        151L)
   fit_A_simp    <- fit_or_load_brm("A_simp",      form_A_simp,   df_qc, "y_world", priors_A_simp, ADAPT_DELTA, 20L)
+  fit_A_base95  <- fit_or_load_brm("A_base_ad95", form_A_base,   df_qc, "y_world", priors_A_base, 0.95,        152L)
   fit_A_axial   <- fit_or_load_brm("A_axial",     form_A_axial,  df_qc, "y_axial", priors_A_simp, ADAPT_DELTA, 30L)
 
-  # Check all hard gates
+  # Check all hard gates (harmonic circular_rhat + circular ESS across all b_, sd_, r_*)
   diag_list <- list(
     B_full      = check_gates(fit_B_full,   "B_full"),
     B_main_ad95 = check_gates(fit_B_main95, "B_main_ad95"),
     B_rslope    = check_gates(fit_B_rslope, "B_rslope"),
     B_tod       = check_gates(fit_B_tod,    "B_tod"),
+    B_base_ad95 = check_gates(fit_B_base95, "B_base_ad95"),
     A_simp      = check_gates(fit_A_simp,   "A_simp"),
+    A_base_ad95 = check_gates(fit_A_base95, "A_base_ad95"),
     A_axial     = check_gates(fit_A_axial,  "A_axial")
   )
   diag_tbl <- purrr::map_dfr(diag_list, "summary")
   readr::write_csv(diag_tbl, file.path(table_dir, "02_mcmc_diagnostics.csv"))
 
-  # PSIS-LOO comparison
+  # Trial-level PSIS-LOO comparison (gate-passing models + no-cue baselines)
   loos <- list(
     B_full      = loo_or_load(fit_B_full,   "B_full"),
     B_main_ad95 = loo_or_load(fit_B_main95, "B_main_ad95"),
-    B_rslope    = loo_or_load(fit_B_rslope, "B_rslope"),
     B_tod       = loo_or_load(fit_B_tod,    "B_tod"),
+    B_base_ad95 = loo_or_load(fit_B_base95, "B_base_ad95"),
     A_simp      = loo_or_load(fit_A_simp,   "A_simp"),
-    A_axial     = loo_or_load(fit_A_axial,  "A_axial")
+    A_base_ad95 = loo_or_load(fit_A_base95, "A_base_ad95")
   )
-  loo_cmp <- as_tibble(loo::loo_compare(loos), rownames = "model") |>
+  loo_raw <- loo::loo_compare(loos)
+  loo_df  <- if (is.data.frame(loo_raw)) {
+    as_tibble(loo_raw)
+  } else {
+    as_tibble(as.data.frame(loo_raw), rownames = "model")
+  }
+  loo_cmp <- loo_df |>
+    select(model, elpd_diff, se_diff) |>
     left_join(
       purrr::imap_dfr(loos, function(l, nm) {
         k <- l$diagnostics$pareto_k
@@ -1019,8 +1304,164 @@ run_vr_unwrap_pipeline <- function() {
     )
   readr::write_csv(loo_cmp, file.path(table_dir, "03_loo_comparison.csv"))
 
+  # Nested Individual-level PSIS-LOIO CV + treatment-stratified paired ELPD
+  loio_cache <- file.path(cache_dir, "vr_unwrap_loio_results.rds")
+  loio_results <- if (!FORCE_REFIT && file.exists(loio_cache)) {
+    message("Loading cached nested PSIS-LOIO results: ", loio_cache)
+    readRDS(loio_cache)
+  } else {
+    res <- list(
+      B_full      = compute_loio_fit(fit_B_full,   "y_ret",   df_qc, "B_full"),
+      B_main_ad95 = compute_loio_fit(fit_B_main95, "y_ret",   df_qc, "B_main_ad95"),
+      B_tod       = compute_loio_fit(fit_B_tod,    "y_ret",   df_qc, "B_tod"),
+      B_base_ad95 = compute_loio_fit(fit_B_base95, "y_ret",   df_qc, "B_base_ad95"),
+      A_simp      = compute_loio_fit(fit_A_simp,   "y_world", df_qc, "A_simp"),
+      A_base_ad95 = compute_loio_fit(fit_A_base95, "y_world", df_qc, "A_base_ad95")
+    )
+    saveRDS(res, loio_cache)
+    res
+  }
+  loio_cmp <- compare_group_loo(loio_results)
+  readr::write_csv(loio_cmp, file.path(table_dir, "03b_loio_comparison.csv"))
+
+  pair_diff <- function(ra, rb, label) {
+    d <- ra$elpd_i - rb$elpd_i
+    tibble(comparison = label, delta_elpd = sum(d), se_delta = sqrt(length(d) * stats::var(d)),
+           z_score = sum(d) / sqrt(length(d) * stats::var(d)),
+           n_anim_better = sum(d > 0), n_anim_total = length(d))
+  }
+  loio_pair <- bind_rows(
+    pair_diff(loio_results$B_full,      loio_results$B_base_ad95, "LOIO: B_full - B_base (cues vs no-cue)"),
+    pair_diff(loio_results$B_main_ad95, loio_results$B_base_ad95, "LOIO: B_main_ad95 - B_base (main cues vs no-cue)"),
+    pair_diff(loio_results$B_full,      loio_results$B_main_ad95, "LOIO: B_full - B_main_ad95 (interactions vs main)"),
+    pair_diff(loio_results$B_tod,       loio_results$B_full,      "LOIO: B_tod - B_full (time-of-day)"),
+    pair_diff(loio_results$A_simp,      loio_results$A_base_ad95, "LOIO: A_simp - A_base (world cues vs no-cue)"),
+    pair_diff(loio_results$B_full,      loio_results$A_simp,      "LOIO: B_full - A_simp (retention vs world-frame)"),
+    pair_diff(loio_results$B_base_ad95, loio_results$A_base_ad95, "LOIO: B_base - A_base (baseline retention vs world)")
+  )
+  readr::write_csv(loio_pair, file.path(table_dir, "03c_loio_paired_contrasts.csv"))
+
+  strat_trial_loo <- function(la, lb, label) {
+    d <- la$pointwise[, "elpd_loo"] - lb$pointwise[, "elpd_loo"]
+    df_tmp <- tibble(condition = df_qc$condition, animal_id = df_qc$animal_id, d = d)
+    anim_agg <- df_tmp |> group_by(condition, animal_id) |> summarise(d_anim = sum(d), .groups = "drop") |>
+      group_by(condition) |> summarise(n_anim = n(), se_anim_clust = sqrt(n() * stats::var(d_anim)),
+                                       n_anim_better = sum(d_anim > 0), .groups = "drop")
+    df_tmp |> group_by(condition) |>
+      summarise(comparison = label, level = "Trial PSIS-LOO", n_trials = n(),
+                delta_elpd = sum(d), se_delta = sqrt(n() * stats::var(d)),
+                mean_delta_per_trial = mean(d), .groups = "drop") |>
+      left_join(anim_agg, by = "condition") |>
+      mutate(z_score = delta_elpd / se_delta, z_anim_clust = delta_elpd / se_anim_clust)
+  }
+  strat_loio <- function(ra, rb, label) {
+    purrr::map_dfr(COND_LEVELS, function(c_nm) {
+      va <- ra$elpd_ic[, c_nm]; vb <- rb$elpd_ic[, c_nm]; ok <- is.finite(va) & is.finite(vb); d <- va[ok] - vb[ok]
+      n_tr <- sum(df_qc$condition == c_nm)
+      tibble(condition = factor(c_nm, levels = COND_LEVELS), comparison = label, level = "Individual PSIS-LOIO",
+             n_trials = n_tr, delta_elpd = sum(d), se_delta = sqrt(length(d) * stats::var(d)),
+             mean_delta_per_trial = sum(d) / n_tr, n_anim = length(d),
+             se_anim_clust = sqrt(length(d) * stats::var(d)), n_anim_better = sum(d > 0),
+             z_score = sum(d) / sqrt(length(d) * stats::var(d)), z_anim_clust = sum(d) / sqrt(length(d) * stats::var(d)))
+    })
+  }
+  strat_tbl <- bind_rows(
+    strat_trial_loo(loos$B_full,      loos$B_base_ad95, "B_full - B_base"),
+    strat_trial_loo(loos$B_main_ad95, loos$B_base_ad95, "B_main_ad95 - B_base"),
+    strat_trial_loo(loos$B_full,      loos$B_main_ad95, "B_full - B_main_ad95"),
+    strat_trial_loo(loos$A_simp,      loos$A_base_ad95, "A_simp - A_base"),
+    strat_loio(loio_results$B_full,      loio_results$B_base_ad95, "B_full - B_base"),
+    strat_loio(loio_results$B_main_ad95, loio_results$B_base_ad95, "B_main_ad95 - B_base"),
+    strat_loio(loio_results$B_full,      loio_results$B_main_ad95, "B_full - B_main_ad95"),
+    strat_loio(loio_results$A_simp,      loio_results$A_base_ad95, "A_simp - A_base")
+  )
+  readr::write_csv(strat_tbl, file.path(table_dir, "03d_elpd_stratified_by_condition.csv"))
+
+  # Figure 12: Paired pointwise overall, per-individual, and treatment-stratified ELPD
+  overall_df <- bind_rows(
+    tibble(
+      comparison = c("B_main_ad95 - B_base", "B_full - B_base", "B_full - B_main_ad95", "A_simp - A_base"),
+      level = "Trial PSIS-LOO",
+      delta_elpd = c(
+        sum(loos$B_main_ad95$pointwise[, "elpd_loo"] - loos$B_base_ad95$pointwise[, "elpd_loo"]),
+        sum(loos$B_full$pointwise[, "elpd_loo"] - loos$B_base_ad95$pointwise[, "elpd_loo"]),
+        sum(loos$B_full$pointwise[, "elpd_loo"] - loos$B_main_ad95$pointwise[, "elpd_loo"]),
+        sum(loos$A_simp$pointwise[, "elpd_loo"] - loos$A_base_ad95$pointwise[, "elpd_loo"])
+      ),
+      se_delta = c(
+        sqrt(nrow(df_qc) * var(loos$B_main_ad95$pointwise[, "elpd_loo"] - loos$B_base_ad95$pointwise[, "elpd_loo"])),
+        sqrt(nrow(df_qc) * var(loos$B_full$pointwise[, "elpd_loo"] - loos$B_base_ad95$pointwise[, "elpd_loo"])),
+        sqrt(nrow(df_qc) * var(loos$B_full$pointwise[, "elpd_loo"] - loos$B_main_ad95$pointwise[, "elpd_loo"])),
+        sqrt(nrow(df_qc) * var(loos$A_simp$pointwise[, "elpd_loo"] - loos$A_base_ad95$pointwise[, "elpd_loo"]))
+      )
+    ),
+    loio_pair |> filter(comparison %in% c(
+      "LOIO: B_main_ad95 - B_base (main cues vs no-cue)", "LOIO: B_full - B_base (cues vs no-cue)",
+      "LOIO: B_full - B_main_ad95 (interactions vs main)", "LOIO: A_simp - A_base (world cues vs no-cue)"
+    )) |> mutate(
+      comparison = recode(comparison,
+        "LOIO: B_main_ad95 - B_base (main cues vs no-cue)" = "B_main_ad95 - B_base",
+        "LOIO: B_full - B_base (cues vs no-cue)"           = "B_full - B_base",
+        "LOIO: B_full - B_main_ad95 (interactions vs main)" = "B_full - B_main_ad95",
+        "LOIO: A_simp - A_base (world cues vs no-cue)"     = "A_simp - A_base"
+      ), level = "Individual PSIS-LOIO"
+    ) |> select(comparison, level, delta_elpd, se_delta)
+  ) |> mutate(
+    comparison = factor(comparison, levels = rev(c("B_full - B_base", "B_main_ad95 - B_base", "B_full - B_main_ad95", "A_simp - A_base"))),
+    level = factor(level, levels = c("Individual PSIS-LOIO", "Trial PSIS-LOO"))
+  )
+  pd12 <- position_dodge(width = 0.45)
+  p12a <- ggplot(overall_df, aes(delta_elpd, comparison, colour = level)) +
+    geom_vline(xintercept = 0, colour = RULE, linetype = "dashed", linewidth = 0.5) +
+    geom_errorbar(aes(xmin = delta_elpd - 1.645 * se_delta, xmax = delta_elpd + 1.645 * se_delta),
+                  orientation = "y", width = 0.2, position = pd12, linewidth = 0.65) +
+    geom_point(position = pd12, size = 2.4) +
+    scale_colour_manual(values = c("Individual PSIS-LOIO" = BLUE, "Trial PSIS-LOO" = AMBER), name = NULL) +
+    labs(title = "A. Overall out-of-sample ELPD gain (treatment vs. no-cue baseline)",
+         subtitle = "Points: ΔELPD; bars: ±1.645 SE (90% interval). Positive favors the first model.",
+         x = expression(Delta * "ELPD"), y = NULL) +
+    theme_unwrap(base_size = 8.8) + theme(legend.position = "bottom")
+  ind_pair_df <- bind_rows(
+    tibble(animal_id = loio_results$B_full$groups, d_i = as.numeric(loio_results$B_full$elpd_i - loio_results$B_base_ad95$elpd_i), comparison = "B_full - B_base"),
+    tibble(animal_id = loio_results$B_main_ad95$groups, d_i = as.numeric(loio_results$B_main_ad95$elpd_i - loio_results$B_base_ad95$elpd_i), comparison = "B_main_ad95 - B_base")
+  )
+  anim_ord_d <- ind_pair_df |> filter(comparison == "B_full - B_base") |> arrange(d_i) |> pull(animal_id)
+  p12_ind <- ind_pair_df |> mutate(animal_f = factor(animal_id, levels = anim_ord_d)) |>
+    ggplot(aes(d_i, animal_f, colour = comparison)) +
+    geom_vline(xintercept = 0, colour = RULE, linetype = "dashed", linewidth = 0.5) +
+    geom_point(position = position_dodge(width = 0.4), size = 1.9, alpha = 0.9) +
+    scale_colour_manual(values = c("B_full - B_base" = BLUE, "B_main_ad95 - B_base" = AMBER), name = NULL) +
+    labs(title = "B. Per-individual paired LOIO ΔELPD (25 moths)",
+         subtitle = "Each point is d_i = elpd_i(cues) − elpd_i(no-cue baseline) for one held-out moth.",
+         x = expression("Individual paired " * Delta * "ELPD"[i]), y = "Animal ID") +
+    theme_unwrap(base_size = 8.2) + theme(legend.position = "bottom")
+  p12b <- strat_tbl |> mutate(
+    comparison = factor(comparison, levels = c("B_full - B_base", "B_main_ad95 - B_base", "B_full - B_main_ad95", "A_simp - A_base")),
+    level = factor(level, levels = c("Individual PSIS-LOIO", "Trial PSIS-LOO"))
+  ) |> ggplot(aes(condition, delta_elpd, colour = level)) +
+    geom_hline(yintercept = 0, colour = RULE, linetype = "dashed", linewidth = 0.45) +
+    geom_errorbar(aes(ymin = delta_elpd - 1.645 * se_delta, ymax = delta_elpd + 1.645 * se_delta),
+                  width = 0.22, position = pd12, linewidth = 0.55) +
+    geom_point(position = pd12, size = 2.0) +
+    facet_wrap(~comparison, scales = "free_y", ncol = 2) +
+    scale_colour_manual(values = c("Individual PSIS-LOIO" = BLUE, "Trial PSIS-LOO" = AMBER), name = NULL) +
+    labs(title = "C. Paired pointwise ELPD difference stratified by cue condition",
+         subtitle = "Blue: held-out individual LOIO ΔELPD ± 1.645 SE (animal-paired); Amber: trial-level LOO ΔELPD ± 1.645 SE.",
+         x = "Cue condition", y = expression("Paired " * Delta * "ELPD")) +
+    theme_unwrap(base_size = 8.5) + theme(legend.position = "bottom")
+  fig12 <- ((p12a | p12_ind) / p12b) + plot_layout(heights = c(1.15, 1.55)) +
+    plot_annotation(
+      title = "Model selection via paired pointwise PSIS-LOO and leave-one-individual-out (PSIS-LOIO) CV",
+      subtitle = "Nested Gauss-Hermite integration over animal direction/concentration and session concentration random effects.",
+      theme = theme(plot.title = element_text(face = "bold", size = 11, family = "Arial", colour = INK),
+                    plot.subtitle = element_text(size = 8.5, family = "Arial", colour = MUTED))
+    )
+  save_fig(fig12, "12_elpd_loo_loio_comparison", 11, 9.0)
+
   # Hard gate enforcement: only interpret models that passed all gates
-  stopifnot(diag_list$B_full$summary$gate_pass, diag_list$A_simp$summary$gate_pass)
+  stopifnot(diag_list$B_full$summary$gate_pass, diag_list$B_main_ad95$summary$gate_pass,
+            diag_list$B_base_ad95$summary$gate_pass, diag_list$A_simp$summary$gate_pass,
+            diag_list$A_base_ad95$summary$gate_pass)
 
   # Posterior predictive checks
   ppc_B <- run_ppc(fit_B_full, df_qc$y_ret,   df_qc, "Model B_full (Heading Retention, 2x2x2)", "06_ppc_model_B_retention")
@@ -1148,7 +1589,7 @@ run_vr_unwrap_pipeline <- function() {
   if (isTRUE(RUN_SENSITIVITY)) {
     sens_specs <- list(
       list(name = "B_qc75", label = "QC75 (fly >= 0.75)",  df = prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.75, 2L, 20, TRUE),  off = 13L),
-      list(name = "B_noqc", label = "No QC (all trials)",  df = prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.00, 999L, 0, FALSE), off = 14L),
+      list(name = "B_noqc", label = "No QC (all trials)",  df = prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.00, 999L, 0, FALSE, drop_na_angles = TRUE), off = 14L),
       list(name = "B_b0",   label = "0 s burn-in",         df = prepare_vr_cue_data(raw_trials, "mean_hdg_b0", 0.90, 2L, 20, TRUE),  off = 15L),
       list(name = "B_b10",  label = "10 s burn-in",        df = prepare_vr_cue_data(raw_trials, "mean_hdg_b10", 0.90, 2L, 20, TRUE), off = 16L),
       list(name = "B_b15",  label = "15 s burn-in",        df = prepare_vr_cue_data(raw_trials, "mean_hdg_b15", 0.90, 2L, 20, TRUE), off = 17L)
@@ -1156,23 +1597,26 @@ run_vr_unwrap_pipeline <- function() {
     sens_res <- purrr::map(sens_specs, function(sp) {
       f <- fit_or_load_brm(sp$name, form_B_full, sp$df, "y_ret", priors_B, ADAPT_DELTA, sp$off)
       dg <- check_gates(f, sp$name)
-      ps <- summarise_posteriors(f, sp$df, sp$label)
-      list(diag = dg$summary, cond = ps$cond, contrasts = ps$contrasts)
+      ps <- if (isTRUE(dg$summary$gate_pass)) summarise_posteriors(f, sp$df, sp$label) else NULL
+      list(diag = dg$summary, cond = if (!is.null(ps)) ps$cond else NULL,
+           contrasts = if (!is.null(ps)) ps$contrasts else NULL)
     })
     sens_diag <- purrr::map_dfr(sens_res, "diag")
+    sens_pass_contrasts <- purrr::compact(purrr::map(sens_res, "contrasts"))
     sens_tbl  <- bind_rows(
       res_B$contrasts |> mutate(spec = "Primary (QC90, 5 s)"),
-      purrr::map_dfr(sens_res, "contrasts") |> rename(spec = model)
+      bind_rows(sens_pass_contrasts) |> rename(spec = model)
     )
     readr::write_csv(sens_diag, file.path(table_dir, "08_sensitivity_diagnostics.csv"))
     readr::write_csv(sens_tbl,  file.path(table_dir, "08_sensitivity_contrasts.csv"))
 
-    # Fig 11: Sensitivity comparison across QC & burn-in specifications
+    # Fig 11: Sensitivity comparison across gate-passing QC & burn-in specifications
     spec_ord <- c("Primary (QC90, 5 s)", "QC75 (fly >= 0.75)", "No QC (all trials)",
                   "0 s burn-in", "10 s burn-in", "15 s burn-in")
+    spec_present <- intersect(spec_ord, unique(sens_tbl$spec))
     p11 <- sens_tbl |>
       filter(contrast %in% c("L - None", "S - None", "M - None", "LSM - None", "SM - S", "LSM - SM", "LS - S")) |>
-      mutate(spec = factor(spec, levels = rev(spec_ord)),
+      mutate(spec = factor(spec, levels = rev(spec_present)),
              contrast = factor(contrast, levels = c("S - None", "LSM - None", "L - None", "M - None", "SM - S", "LS - S", "LSM - SM"))) |>
       ggplot(aes(dkappa, spec, colour = spec == "Primary (QC90, 5 s)")) +
       geom_vline(xintercept = 0, colour = RULE, linetype = "dashed", linewidth = 0.45) +
@@ -1182,16 +1626,84 @@ run_vr_unwrap_pipeline <- function() {
       scale_colour_manual(values = c("FALSE" = GREY, "TRUE" = BLUE), guide = "none") +
       labs(
         title = "Sensitivity analysis: heading-retention concentration contrasts across QC & burn-in rules",
-        subtitle = "Blue: primary Model B_full (QC90, 5 s burn-in). Grey: alternative QC and burn-in windows (posterior mean & 90% HDI).",
+        subtitle = "Only fits passing all hard gates (0 div, R-hat < 1.01, bulk/tail ESS >= 400) are plotted. Blue: primary Model B_full (90% HDI).",
         x = expression(Delta * kappa ~ "(90% HDI)"), y = NULL
       ) +
       theme_unwrap(base_size = 8.5)
     save_fig(p11, "11_sensitivity_qc_burnin", 11, 5.5)
   }
 
+  # v2 Complete-Design Random-Slope Suite (individuals experiencing all 8 cue conditions)
+  c22_out <- NULL
+  if (isTRUE(RUN_COMPLETE_RSLOPE)) {
+    complete_ids <- df_qc |> group_by(animal_id) |>
+      summarise(n_cond = n_distinct(condition), .groups = "drop") |>
+      filter(n_cond == length(COND_LEVELS)) |> pull(animal_id)
+    df_c22 <- df_qc |> filter(animal_id %in% complete_ids) |>
+      mutate(animal_id = factor(animal_id), session_id = factor(session_id),
+             trial_order_z = as.numeric(scale(session_trial_order)))
+    message(sprintf("\nRunning v2 Complete-Design Random-Slope Suite: %d trials | %d complete moths | %d sessions",
+                    nrow(df_c22), nlevels(df_c22$animal_id), nlevels(df_c22$session_id)))
+
+    priors_B_rs <-
+      set_prior("target += unwrap_von_mises_scalar_lpdf(b[1] | 0, 1e-6)", check = FALSE) +
+      set_prior("target += unwrap_von_mises_vect_lpdf(b[2:K] | 0, 2)", check = FALSE) +
+      prior("normal(0, 1.0)", class = "sd", dpar = "mu") +
+      prior("normal(log(exp(0.5) - 1), 1.0)", class = "b", dpar = "kappa", coef = "Intercept") +
+      prior("normal(0, 0.8)", class = "b", dpar = "kappa", coef = "landscape") +
+      prior("normal(0, 0.8)", class = "b", dpar = "kappa", coef = "stars") +
+      prior("normal(0, 0.8)", class = "b", dpar = "kappa", coef = "milkyway") +
+      prior("normal(0, 0.5)", class = "b", dpar = "kappa") +
+      prior("normal(0, 0.5)", class = "sd", dpar = "kappa", coef = "Intercept", group = "animal_id") +
+      prior("normal(0, 0.5)", class = "sd", dpar = "kappa", coef = "Intercept", group = "session_id") +
+      prior("normal(0, 0.35)", class = "sd", dpar = "kappa", group = "animal_id")
+
+    priors_A_rs <-
+      prior("unwrap_von_mises_scalar(0, 1e-6)", class = "Intercept") +
+      prior("normal(0, 0.75)", class = "sd", group = "animal_id", coef = "Intercept") +
+      prior("normal(0.5, 1.0)", class = "Intercept", dpar = "kappa") +
+      prior("normal(0, 1.0)", class = "b", dpar = "kappa") +
+      prior("normal(0, 0.75)", class = "sd", dpar = "kappa", group = "animal_id", coef = "Intercept") +
+      prior("normal(0, 0.35)", class = "sd", dpar = "kappa", group = "animal_id", coef = "landscape") +
+      prior("normal(0, 0.35)", class = "sd", dpar = "kappa", group = "animal_id", coef = "stars") +
+      prior("normal(0, 0.35)", class = "sd", dpar = "kappa", group = "animal_id", coef = "milkyway") +
+      prior("normal(0, 0.75)", class = "sd", dpar = "kappa", group = "session_id")
+
+    form_B_main_rs <- bf(
+      y_ret ~ 0 + Intercept + L_c + S_c + M_c + vr_c + (1 | animal_id),
+      kappa ~ 0 + Intercept + landscape + stars + milkyway + trial_order_z + vr_c +
+        (1 + landscape + stars + milkyway || animal_id) + (1 | session_id),
+      family = unwrap_von_mises
+    )
+    form_A_simp_rs <- bf(
+      y_world ~ 1 + (1 | animal_id),
+      kappa   ~ 1 + landscape * stars * milkyway + trial_order_z + vr_c +
+        (1 + landscape + stars + milkyway || animal_id) + (1 | session_id),
+      family = unwrap_von_mises
+    )
+
+    c22_specs <- list(
+      B_full_rs_c22 = list(form = form_B_rslope,  y = "y_ret",   priors = priors_B_rs,   ad = 0.92, off = 201L),
+      B_main_rs_c22 = list(form = form_B_main_rs, y = "y_ret",   priors = priors_B_rs,   ad = 0.92, off = 202L),
+      B_full_ri_c22 = list(form = form_B_full,    y = "y_ret",   priors = priors_B,      ad = 0.92, off = 203L),
+      B_main_ri_c22 = list(form = form_B_main,    y = "y_ret",   priors = priors_B,      ad = 0.95, off = 204L),
+      B_base_c22    = list(form = form_B_base,    y = "y_ret",   priors = priors_B_base, ad = 0.95, off = 205L),
+      A_simp_rs_c22 = list(form = form_A_simp_rs, y = "y_world", priors = priors_A_rs,   ad = 0.96, off = 206L),
+      A_base_c22    = list(form = form_A_base,    y = "y_world", priors = priors_A_base, ad = 0.95, off = 207L)
+    )
+    c22_fits <- purrr::imap(c22_specs, function(sp, nm) {
+      fit_or_load_brm(nm, sp$form, df_c22, sp$y, sp$priors, sp$ad, sp$off)
+    })
+    c22_diag <- purrr::imap_dfr(c22_fits, function(f, nm) check_gates(f, nm)$summary)
+    readr::write_csv(c22_diag, file.path(table_dir, "02_mcmc_diagnostics_c22.csv"))
+    stopifnot("Complete-22 Cue model failed convergence gate!" = all(c22_diag$gate_pass))
+    c22_out <- list(diagnostics = c22_diag, n_trials = nrow(df_c22), n_animals = nlevels(df_c22$animal_id))
+  }
+
   message("\nPipeline complete. Figures in ", plot_dir, " | Tables in ", table_dir)
   invisible(list(env = env_tbl, design = design, diagnostics = diag_tbl, loo = loo_cmp,
-                 ppc_B = ppc_B, ppc_A = ppc_A, res_B = res_B, res_A = res_A, sensitivity = sens_tbl))
+                 ppc_B = ppc_B, ppc_A = ppc_A, res_B = res_B, res_A = res_A,
+                 sensitivity = sens_tbl, complete_rslope = c22_out))
 }
 
 if (!isTRUE(get0("vr_sourcing_helpers", envir = globalenv()))) {
