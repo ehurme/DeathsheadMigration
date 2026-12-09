@@ -26,8 +26,17 @@ library(lubridate)
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-# Root directory containing session folders (each with *_VR*.csv and AnimalMetadata.json)
-vr_data_dir <- "C:/Users/ehurme/Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData"
+# Root directories containing session folders (each with *_VR*.csv and AnimalMetadata.json).
+# Milkyway data moved to Jaman/Milkyway; scan both Milkyway and Selwyn RunData and
+# deduplicate exact copies automatically in discover_vr_csvs().
+vr_data_candidates <- c(
+  file.path(Sys.getenv("USERPROFILE"), "Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Milkyway"),
+  file.path(Sys.getenv("USERPROFILE"), "Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData"),
+  "C:/Users/ehurme/Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Milkyway",
+  "C:/Users/ehurme/Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData"
+)
+vr_data_dir <- unique(vr_data_candidates[dir.exists(vr_data_candidates)])
+if (length(vr_data_dir) == 0) vr_data_dir <- vr_data_candidates[1:2]
 
 cache_dir   <- "cache"
 output_rds  <- file.path(cache_dir, "vr_trials_summary.rds")
@@ -367,16 +376,19 @@ map_stimulus_cues <- function(config_file, lookup = cue_lookup_table) {
 # ── 1. Discover & deduplicate trajectory CSV files ────────────────────────────
 
 discover_vr_csvs <- function(root_dir) {
-  if (!dir.exists(root_dir)) {
-    stop("VR data directory does not exist: ", root_dir)
+  existing <- root_dir[dir.exists(root_dir)]
+  if (length(existing) == 0) {
+    stop("VR data directory does not exist: ", paste(root_dir, collapse = ", "))
   }
-  all_files <- sort(list.files(
-    root_dir,
-    pattern = "\\.csv(\\.gz)?$",
-    recursive = TRUE,
-    full.names = TRUE,
-    ignore.case = TRUE
-  ))
+  all_files <- sort(unique(unlist(lapply(existing, function(rd) {
+    list.files(
+      rd,
+      pattern = "\\.csv(\\.gz)?$",
+      recursive = TRUE,
+      full.names = TRUE,
+      ignore.case = TRUE
+    )
+  }))))
   if (length(all_files) == 0) {
     stop("No .csv or .csv.gz files found under: ", root_dir)
   }
