@@ -3,7 +3,8 @@
 
 Python implementation using Bambi >= 0.22 + PyMC >= 6.3 + nutpie + the latest
 `jgraving/unwrap` framework (PR #227/#234 adaptive-quadrature PSIS-LOIO with
-concentration random slopes).
+concentration random slopes + PR #239 optional JAX LOIO backend + PR #245
+chunked `graph_log_likelihood`).
 
 Two complementary hierarchical model families on complete-design moths
 (individuals experiencing all 3 AGL levels under QC90):
@@ -772,6 +773,8 @@ def run_pipeline(
     filter_complete: bool = True,
     apply_auto_qc: bool = True,
     n_jobs: int = 15,
+    loio_backend: str = "auto",
+    loio_float32: bool = False,
     selection_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     apply_unwrap_style()
@@ -852,6 +855,7 @@ def run_pipeline(
             mu_slope_cols=built[nm]["slopes"],
             cache_path=CACHE_DIR / f"py_vr_agl_loio_{nm}_{d_hash}.pkl",
             force=force_refit,
+            n_jobs=n_jobs,
         )
 
     loio_vm = {}
@@ -873,6 +877,8 @@ def run_pipeline(
             cache_path=CACHE_DIR / f"py_vr_agl_loio_{nm}_{d_hash}.pkl",
             force=force_refit,
             n_jobs=n_jobs,
+            backend=loio_backend,
+            float32=loio_float32,
         )
 
     loo_all = pd.concat(
@@ -1265,6 +1271,8 @@ def main() -> None:
         filter_complete=not args.all_animals,
         apply_auto_qc=not args.no_auto_qc,
         n_jobs=args.cores,
+        loio_backend=args.loio_backend,
+        loio_float32=args.loio_float32,
         selection_kwargs=sel_kw,
     )
 

@@ -3,7 +3,8 @@
 
 Python implementation using the latest `jgraving/unwrap` framework
 (Bambi >= 0.22 + PyMC >= 6.3 + nutpie + PR #227/#234 adaptive-quadrature
-PSIS-LOIO with concentration random slopes).
+PSIS-LOIO with concentration random slopes + PR #239 optional JAX LOIO backend
++ PR #245 chunked `graph_log_likelihood`).
 
 Hierarchical circular model suites of the 2 x 2 x 2 (Landscape x Stars x
 Milky Way) within-animal factorial design:
@@ -51,6 +52,7 @@ import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import xarray as xr
 from scipy.stats import chi2_contingency
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -107,10 +109,10 @@ PLOT_DIR = CACHE_DIR / "vr_plots" / "unwrap_py"
 TABLE_DIR = PLOT_DIR / "tables"
 
 SEED = 20261205
-CHAINS = 8
-CORES_MCMC = 8
-DRAWS = 1000
-TUNE = 2000
+CHAINS = 4
+CORES_MCMC = 4
+DRAWS = 2500
+TUNE = 1500
 TARGET_ACCEPT = 0.92
 N_PRIOR_SIM = 400
 N_PPC_DRAWS = 400
@@ -219,8 +221,12 @@ def prepare_vr_cue_data(
     d["animal_id"] = pd.Categorical(d["animal_id"].astype(str))
     d["session_id"] = pd.Categorical(d["session_id"].astype(str))
     sto = d["session_trial_order"].to_numpy(dtype=float)
-    std_sto = float(np.nanstd(sto, ddof=1)) if len(sto) > 1 else 1.0
-    d["trial_order_z"] = (sto - np.nanmean(sto)) / (std_sto if std_sto > 0 else 1.0)
+    if len(sto) > 0 and np.any(np.isfinite(sto)):
+        mean_sto = float(np.nanmean(sto))
+        std_sto = float(np.nanstd(sto, ddof=1)) if np.sum(np.isfinite(sto)) > 1 else 1.0
+        d["trial_order_z"] = (sto - mean_sto) / (std_sto if std_sto > 0 else 1.0)
+    else:
+        d["trial_order_z"] = np.zeros(len(sto), dtype=float)
     return d, filter_tag
 
 
@@ -666,12 +672,25 @@ def run_prior_predictive(df_qc: pd.DataFrame, n_sim: int = N_PRIOR_SIM) -> None:
 
 # ── 4. Bambi Model Builders (Unipolar + Axial/Bipolar 180-deg + Sequential) ───
 
-def build_cue_model(spec: str, df: pd.DataFrame) -> tuple[bmb.Model, tuple[str, ...], str, tuple[str, ...]]:
+def build_cue_model(
+    spec: str,
+    df: pd.DataFrame,
+    *,
+    noncentered_session: bool | None = None,
+) -> tuple[bmb.Model, tuple[str, ...], str, tuple[str, ...]]:
     """Build a Bambi/PyMC von Mises model for the 2x2x2 cue experiment."""
     k_int = bmb.Prior("Normal", mu=float(inverse_softplus(0.5)), sigma=1.0)
     k_main = bmb.Prior("Normal", mu=0.0, sigma=0.8)
     k_small = bmb.Prior("Normal", mu=0.0, sigma=0.5)
-    k_re_int = bmb.Prior("Normal", mu=0.0, sigma=bmb.Prior("HalfNormal", sigma=0.5), noncentered=True)
+    k_re_anim = bmb.Prior("Normal", mu=0.0, sigma=bmb.Prior("HalfNormal", sigma=0.5), noncentered=True)
+    # Data-rich unipolar sessions (~58 trials/session, sigma ~ 1.0) mix far better
+    # centered; low-kappa axial/bipolar models (or sparse/null simulations) keep
+    # session_id non-centered to avoid funnel geometry when session kappa -> 0.
+    is_axial_or_seq = spec in ("A_axial", "A_axial_base", "C_seq_axial", "C_seq_order", "C_seq_axial_base")
+    nc_sess = is_axial_or_seq if noncentered_session is None else bool(noncentered_session)
+    k_re_sess = bmb.Prior(
+        "Normal", mu=0.0, sigma=bmb.Prior("HalfNormal", sigma=0.5), noncentered=nc_sess
+    )
     k_re_slp = bmb.Prior("Normal", mu=0.0, sigma=bmb.Prior("HalfNormal", sigma=0.35), noncentered=True)
     mu_shift = bmb.Prior("VonMises", mu=0.0, kappa=2.0)
     mu_re_B = bmb.Prior("VonMises", mu=0.0, kappa=bmb.Prior("LogNormal", mu=float(np.log(3.0)), sigma=0.5))
@@ -690,8 +709,8 @@ def build_cue_model(spec: str, df: pd.DataFrame) -> tuple[bmb.Model, tuple[str, 
         "landscape:stars:milkyway": k_small,
         "trial_order_z": k_small,
         "vr_c": k_small,
-        "1|animal_id": k_re_int,
-        "1|session_id": k_re_int,
+        "1|animal_id": k_re_anim,
+        "1|session_id": k_re_sess,
     }
     main_kap_priors = {
         "Intercept": k_int,
@@ -700,15 +719,15 @@ def build_cue_model(spec: str, df: pd.DataFrame) -> tuple[bmb.Model, tuple[str, 
         "milkyway": k_main,
         "trial_order_z": k_small,
         "vr_c": k_small,
-        "1|animal_id": k_re_int,
-        "1|session_id": k_re_int,
+        "1|animal_id": k_re_anim,
+        "1|session_id": k_re_sess,
     }
     base_kap_priors = {
         "Intercept": k_int,
         "trial_order_z": k_small,
         "vr_c": k_small,
-        "1|animal_id": k_re_int,
-        "1|session_id": k_re_int,
+        "1|animal_id": k_re_anim,
+        "1|session_id": k_re_sess,
     }
 
     slope_cols: tuple[str, ...] = ()
@@ -907,13 +926,16 @@ def run_ppc(
     n_draws: int = N_PPC_DRAWS,
 ) -> dict[str, pd.DataFrame]:
     rng = np.random.default_rng(SEED + 500)
-    pred = model.predict(idata, kind="response_params", inplace=False)
-    mu_all = wrap_pi(pred.posterior["mu"].values).reshape(-1, len(df))
-    kap_all = pred.posterior["kappa"].values.reshape(-1, len(df))
-    del pred
-
-    draw_idx = np.linspace(0, mu_all.shape[0] - 1, n_draws, dtype=int)
-    yrep = wrap_pi(rng.vonmises(mu_all[draw_idx], kap_all[draw_idx]))
+    nc = int(idata.posterior.sizes["chain"])
+    nd = int(idata.posterior.sizes["draw"])
+    per_chain = max(1, int(np.ceil(n_draws / nc)))
+    draw_sel = np.linspace(0, nd - 1, min(nd, per_chain), dtype=int)
+    sub_idata = xr.DataTree.from_dict({"posterior": idata.posterior.isel(draw=draw_sel)})
+    pred = model.predict(sub_idata, kind="response_params", inplace=False)
+    mu_sub = wrap_pi(pred.posterior["mu"].values).reshape(-1, len(df))[:n_draws]
+    kap_sub = pred.posterior["kappa"].values.reshape(-1, len(df))[:n_draws]
+    del pred, sub_idata
+    yrep = wrap_pi(rng.vonmises(mu_sub, kap_sub))
 
     cond_rows = []
     for c in COND_LEVELS:
@@ -1468,6 +1490,29 @@ def plot_result_figures(
         save_fig(fig, PLOT_DIR, "13_bipolar_axial_models")
 
 
+def _fit_one_cue_worker(
+    nm: str,
+    df: pd.DataFrame,
+    d_hash: str,
+    ta: float,
+    soff: int,
+    draws: int,
+    tune: int,
+    chains: int,
+    cores_per_model: int,
+    force_refit: bool,
+) -> dict[str, Any]:
+    """Top-level picklable worker to build, fit/load, and gate-check one cue model."""
+    m, circ_v, ycol, slopes = build_cue_model(nm, df)
+    idata = fit_or_load_bambi(
+        nm, m, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=d_hash,
+        seed=SEED + soff, draws=draws, tune=tune, chains=chains, cores=cores_per_model,
+        target_accept=ta, force_refit=force_refit,
+    )
+    dg = check_gates(idata, nm, circ_var_names=circ_v, family="vonmises")
+    return {"name": nm, "y_col": ycol, "slopes": slopes, "diag": dg}
+
+
 # ── 7. Main Execution Pipeline ────────────────────────────────────────────────
 
 def run_pipeline(
@@ -1479,6 +1524,8 @@ def run_pipeline(
     verify_raw_csv: bool = True,
     apply_auto_qc: bool = True,
     n_jobs: int = 15,
+    loio_backend: str = "auto",
+    loio_float32: bool = False,
     selection_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     apply_unwrap_style()
@@ -1514,17 +1561,17 @@ def run_pipeline(
         ["animal_id", "session_id", "condition", "y_ret", "y_world", "y_axial", "trial_order_z", "vr_c"],
     )
 
-    # Core model suite (Unipolar Retention B, World-Frame A, World-Frame 180-deg Axial A_axial)
+    # Core model suite: (name, target_accept, seed_offset, draws, tune)
     core_specs = [
-        ("B_full",       TARGET_ACCEPT, 0),
-        ("B_main",       TARGET_ACCEPT, 11),
-        ("B_rslope",     0.94,          40),
-        ("B_tod",        TARGET_ACCEPT, 12),
-        ("B_base",       TARGET_ACCEPT, 151),
-        ("A_simp",       TARGET_ACCEPT, 20),
-        ("A_base",       TARGET_ACCEPT, 152),
-        ("A_axial",      TARGET_ACCEPT, 30),
-        ("A_axial_base", TARGET_ACCEPT, 31),
+        ("B_full",       TARGET_ACCEPT, 0,   DRAWS, TUNE),
+        ("B_main",       TARGET_ACCEPT, 11,  3000,  2000),
+        ("B_rslope",     0.94,          40,  DRAWS, TUNE),
+        ("B_tod",        TARGET_ACCEPT, 12,  3000,  2000),
+        ("B_base",       TARGET_ACCEPT, 151, DRAWS, TUNE),
+        ("A_simp",       TARGET_ACCEPT, 20,  DRAWS, TUNE),
+        ("A_base",       TARGET_ACCEPT, 152, DRAWS, TUNE),
+        ("A_axial",      TARGET_ACCEPT, 30,  DRAWS, TUNE),
+        ("A_axial_base", TARGET_ACCEPT, 31,  DRAWS, TUNE),
     ]
 
     models: dict[str, bmb.Model] = {}
@@ -1533,20 +1580,34 @@ def run_pipeline(
     slope_map: dict[str, tuple[str, ...]] = {}
     diag_list: dict[str, dict[str, Any]] = {}
 
-    # Use up to 8 chains in parallel (within the user's --cores budget) for high ESS
-    mcmc_cores = min(CHAINS, max(1, int(n_jobs)))
-    for nm, ta, soff in core_specs:
-        m, circ_v, ycol, slopes = build_cue_model(nm, df_qc)
-        idata = fit_or_load_bambi(
-            nm, m, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=d_hash,
-            seed=SEED + soff, draws=DRAWS, tune=TUNE, chains=CHAINS, cores=mcmc_cores,
-            target_accept=ta, force_refit=force_refit,
+    # Run up to 3 models concurrently x 4 chains each (<= 12 cores, well within 15-core budget)
+    from joblib import Parallel, delayed
+
+    n_concurrent = min(3, max(1, int(n_jobs) // CHAINS))
+    cores_per_model = min(CHAINS, max(1, int(n_jobs) // n_concurrent))
+    print(f"Fitting {len(core_specs)} core models ({n_concurrent} concurrent x {cores_per_model} chains)...")
+
+    if n_concurrent > 1:
+        core_out = Parallel(n_jobs=n_concurrent, prefer="processes")(
+            delayed(_fit_one_cue_worker)(
+                nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit
+            )
+            for nm, ta, soff, drw, tun in core_specs
         )
+    else:
+        core_out = [
+            _fit_one_cue_worker(nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit)
+            for nm, ta, soff, drw, tun in core_specs
+        ]
+
+    for item in core_out:
+        nm = item["name"]
+        m, _, ycol, slopes = build_cue_model(nm, df_qc)
         models[nm] = m
-        idatas[nm] = idata
+        idatas[nm] = az.from_netcdf(CACHE_DIR / f"py_vr_unwrap_{nm}.nc")
         y_cols[nm] = ycol
         slope_map[nm] = slopes
-        diag_list[nm] = check_gates(idata, nm, circ_var_names=circ_v, family="vonmises")
+        diag_list[nm] = item["diag"]
 
     # Sequential 0-deg / 180-deg Bipolar Bearing Maintenance Suite (on trials with a prior valid trial)
     seq_models, seq_idatas, seq_loos, seq_loio = {}, {}, {}, {}
@@ -1557,22 +1618,36 @@ def run_pipeline(
         seq_hash = dataframe_hash(
             df_seq, ["animal_id", "session_id", "condition", "y_seq_axial", "trial_order_z", "vr_c"]
         )
-        for nm, ta, soff in [
+        seq_specs = [
             ("C_seq_axial", TARGET_ACCEPT, 60),
             ("C_seq_order", TARGET_ACCEPT, 61),
             ("C_seq_axial_base", TARGET_ACCEPT, 62),
-        ]:
-            sm, scirc, sy, sslopes = build_cue_model(nm, df_seq)
-            sid = fit_or_load_bambi(
-                nm, sm, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=seq_hash,
-                seed=SEED + soff, draws=DRAWS, tune=TUNE, chains=CHAINS, cores=mcmc_cores,
-                target_accept=ta, force_refit=force_refit,
+        ]
+        if n_concurrent > 1:
+            seq_out = Parallel(n_jobs=min(n_concurrent, len(seq_specs)), prefer="processes")(
+                delayed(_fit_one_cue_worker)(
+                    nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit
+                )
+                for nm, ta, soff in seq_specs
             )
+        else:
+            seq_out = [
+                _fit_one_cue_worker(nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit)
+                for nm, ta, soff in seq_specs
+            ]
+        for item in seq_out:
+            nm = item["name"]
+            sm, _, sy, sslopes = build_cue_model(nm, df_seq)
+            sid = az.from_netcdf(CACHE_DIR / f"py_vr_unwrap_{nm}.nc")
             seq_models[nm] = sm
             seq_idatas[nm] = sid
-            diag_list[nm] = check_gates(sid, nm, circ_var_names=scirc, family="vonmises")
+            diag_list[nm] = item["diag"]
             if diag_list[nm]["summary"]["gate_pass"]:
-                seq_loos[nm] = compute_trial_loo(sid, sm, sy, nm)
+                seq_loos[nm] = compute_trial_loo(
+                    sid, sm, sy, nm,
+                    cache_path=CACHE_DIR / f"py_vr_unwrap_loo_{nm}_{seq_hash}.pkl",
+                    force=force_refit,
+                )
                 seq_loio[nm] = compute_loio_vonmises(
                     sid, sm, df_seq, sy, nm,
                     group_col="animal_id", session_col="session_id",
@@ -1580,6 +1655,7 @@ def run_pipeline(
                     slope_cols=sslopes, n_nodes=7, method="adaptive",
                     cache_path=CACHE_DIR / f"py_vr_unwrap_loio_{nm}_{seq_hash}.pkl",
                     force=force_refit, n_jobs=n_jobs,
+                    backend=loio_backend, float32=loio_float32,
                 )
 
     diag_tbl = pd.DataFrame([d["summary"] for d in diag_list.values()])
@@ -1590,21 +1666,31 @@ def run_pipeline(
         if not diag_list[nm]["summary"]["gate_pass"]:
             raise RuntimeError(f"Primary model {nm} failed convergence gates!")
 
-    # Trial-level PSIS-LOO
+    # Trial-level PSIS-LOO (put B_rslope last so all 1D adaptive LOIOs cache first)
     loo_names = [
         nm
-        for nm in ["B_rslope", "B_full", "B_main", "B_tod", "B_base", "A_simp", "A_base", "A_axial", "A_axial_base"]
+        for nm in ["B_full", "B_main", "B_tod", "B_base", "A_simp", "A_base", "A_axial", "A_axial_base", "B_rslope"]
         if diag_list[nm]["summary"]["gate_pass"]
     ]
-    loos = {nm: compute_trial_loo(idatas[nm], models[nm], y_cols[nm], nm) for nm in loo_names}
+    loos = {
+        nm: compute_trial_loo(
+            idatas[nm], models[nm], y_cols[nm], nm,
+            cache_path=CACHE_DIR / f"py_vr_unwrap_loo_{nm}_{d_hash}.pkl",
+            force=force_refit,
+        )
+        for nm in loo_names
+    }
     loo_cmp = compare_trial_loo(loos, family="vonmises")
     if seq_loos:
         loo_cmp = pd.concat([loo_cmp, compare_trial_loo(seq_loos, family="vonmises_seq_bipolar")], ignore_index=True)
     loo_cmp.to_csv(TABLE_DIR / "03_loo_comparison.csv", index=False)
     print("\nTrial-level PSIS-LOO comparison:\n", loo_cmp.to_string(index=False))
 
-    # Adaptive Individual-level PSIS-LOIO (unwrap PR #227 & #234, up to 15 cores)
-    print(f"\nComputing Adaptive Individual PSIS-LOIO (unwrap PR #227/#234, up to {n_jobs} cores)...")
+    # Adaptive Individual-level PSIS-LOIO (unwrap PR #227/#234/#239, up to 15 cores)
+    print(
+        f"\nComputing Adaptive Individual PSIS-LOIO (unwrap PR #227/#234/#239, "
+        f"backend={loio_backend}, up to {n_jobs} cores)..."
+    )
     loio_res = {}
     for nm in loo_names:
         slopes = slope_map[nm]
@@ -1616,6 +1702,7 @@ def run_pipeline(
             slope_cols=slopes, n_nodes=n_nodes, method="adaptive",
             cache_path=CACHE_DIR / f"py_vr_unwrap_loio_{nm}_{d_hash}.pkl",
             force=force_refit, n_jobs=n_jobs,
+            backend=loio_backend, float32=loio_float32,
         )
     loio_cmp = compare_loio_dict(loio_res, family="vonmises")
     if seq_loio:
@@ -1860,6 +1947,7 @@ def run_pipeline(
                         method="adaptive",
                         cache_path=CACHE_DIR / f"py_vr_unwrap_loio_{nm}_{c22_hash}.pkl",
                         force=force_refit, n_jobs=n_jobs,
+                        backend=loio_backend, float32=loio_float32,
                     )
             c22_diag_tbl = pd.DataFrame(c22_diags)
             c22_diag_tbl.to_csv(TABLE_DIR / "02_mcmc_diagnostics_c22.csv", index=False)
@@ -1928,6 +2016,8 @@ def main() -> None:
         verify_raw_csv=not args.skip_raw_verify,
         apply_auto_qc=not args.no_auto_qc,
         n_jobs=args.cores,
+        loio_backend=args.loio_backend,
+        loio_float32=args.loio_float32,
         selection_kwargs=sel_kw,
     )
 

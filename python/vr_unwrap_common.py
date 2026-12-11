@@ -1,8 +1,9 @@
 """Shared utilities for Death's-head hawkmoth VR circular & straightness models.
 
 Built on the latest `jgraving/unwrap` Python package (Bambi >= 0.22, PyMC >= 6.3,
-ArviZ >= 1.3, nutpie, and PR #227/#234 adaptive-quadrature PSIS-LOIO with
-concentration random slopes).
+ArviZ >= 1.3, nutpie, PR #227/#234 adaptive-quadrature PSIS-LOIO with
+concentration random slopes, PR #239 optional JAX LOIO backend, and PR #245
+chunked `graph_log_likelihood`).
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ import xarray as xr
 from joblib import Parallel, delayed
 from matplotlib import font_manager
 from matplotlib.font_manager import FontProperties
-from numba import njit, prange
+from numba import njit, prange, set_num_threads, get_num_threads
 from scipy.special import betaln, expit, gammaln, i0e, logsumexp
 
 import unwrap
@@ -323,6 +324,22 @@ def add_selection_cli_args(parser: Any) -> None:
         action="store_true",
         help="Skip automated prop_flying/stops/duration QC (use when externally QC-filtered).",
     )
+    parser.add_argument(
+        "--loio-backend",
+        type=str,
+        choices=["auto", "jax", "numpy"],
+        default="auto",
+        help=(
+            "Adaptive LOIO backend (unwrap PR #239): 'auto' uses JAX on GPU/TPU "
+            "and 15-thread NumPy on CPU; 'jax' forces unwrap's JAX backend; "
+            "'numpy' forces multi-threaded NumPy."
+        ),
+    )
+    parser.add_argument(
+        "--loio-float32",
+        action="store_true",
+        help="Use float32 with --loio-backend jax (faster on GPU/CPU, ~1e-3 ELPD tolerance).",
+    )
 
 
 def _parse_csv_list(raw: str | list[str] | None) -> list[str] | None:
@@ -414,7 +431,7 @@ def apply_selection_filter(
         inc_path = Path(include_csv)
         if not inc_path.exists():
             raise FileNotFoundError(f"--include-csv does not exist: {inc_path}")
-        inc = pd.read_csv(inc_path)
+        inc = pd.read_csv(inc_path, dtype=str)
         # Normalise common alias column names from external QC spreadsheets
         rename_map = {}
         for col in inc.columns:
@@ -446,32 +463,48 @@ def apply_selection_filter(
                 f"Found: {list(inc.columns)}"
             )
         inc_keys = inc[join_cols].dropna(how="all").drop_duplicates().copy()
+
+        def _norm_date_str(v: Any) -> str:
+            if pd.isna(v):
+                return ""
+            s = str(v).strip().replace("/", "-")
+            if len(s) == 8 and s.isdigit():
+                return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+            return s[:10]
+
+        def _norm_id_str(v: Any) -> str:
+            if pd.isna(v):
+                return ""
+            s = str(v).strip()
+            if s.endswith(".0") and s[:-2].lstrip("-").isdigit():
+                return s[:-2]
+            return s
+
         for c in join_cols:
             if c == "experiment_date":
-                inc_keys[c] = (
-                    inc_keys[c]
-                    .astype(str)
-                    .str.strip()
-                    .map(lambda d: f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 and d.isdigit() else d[:10])
-                )
-                out["_tmp_date"] = out["experiment_date"].astype(str).str.slice(0, 10)
+                inc_keys[c] = inc_keys[c].map(_norm_date_str)
+                out["_tmp_date"] = out["experiment_date"].map(_norm_date_str)
             elif c in ("current_trial", "session_trial_order"):
                 inc_keys[c] = pd.to_numeric(inc_keys[c], errors="coerce").astype("Int64")
                 out[f"_tmp_{c}"] = pd.to_numeric(out[c], errors="coerce").astype("Int64")
             else:
-                inc_keys[c] = inc_keys[c].astype(str).str.strip()
-                out[f"_tmp_{c}"] = out[c].astype(str).str.strip()
+                inc_keys[c] = inc_keys[c].map(_norm_id_str)
+                out[f"_tmp_{c}"] = out[c].map(_norm_id_str)
 
         left_on = ["_tmp_date" if c == "experiment_date" else f"_tmp_{c}" for c in join_cols]
         # Row-wise exact match on non-NA values in each include row
         keep_mask = np.zeros(len(out), dtype=bool)
         for _, r in inc_keys.iterrows():
             m_row = np.ones(len(out), dtype=bool)
+            has_any = False
             for lcol, rcol in zip(left_on, join_cols):
                 val = r[rcol]
                 if pd.notna(val) and str(val) != "" and str(val).lower() != "nan":
-                    m_row &= (out[lcol] == val).to_numpy()
-            keep_mask |= m_row
+                    has_any = True
+                    cmp_s = (out[lcol] == val).fillna(False).to_numpy(dtype=bool)
+                    m_row &= cmp_s
+            if has_any:
+                keep_mask |= m_row
         out = out.loc[keep_mask].drop(columns=left_on).copy()
         tags.append(f"csv={inc_path.stem}({','.join(join_cols)})")
 
@@ -517,6 +550,13 @@ def record_environment(table_dir: Path, seed: int) -> pd.DataFrame:
         ("pandas", pd.__version__),
         ("matplotlib", mpl.__version__),
     ]
+    try:
+        import jax
+
+        devs = ",".join(f"{d.platform}:{d.id}" for d in jax.devices())
+        rows.append(("jax", f"{jax.__version__} ({devs})"))
+    except Exception:
+        rows.append(("jax", "not installed"))
     df = pd.DataFrame(rows, columns=["component", "version"])
     df.to_csv(table_dir / "00_environment.csv", index=False)
     print(
@@ -866,12 +906,27 @@ def compute_trial_loo(
     model: bmb.Model,
     y_col: str,
     label: str,
+    *,
+    draw_chunk: int = 250,
+    cache_path: Path | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Compute trial-level PSIS-LOO via unwrap.inference.graph_log_likelihood."""
-    idata_ll = graph_log_likelihood(idata, model)
+    """Compute trial-level PSIS-LOO via `unwrap.inference.graph_log_likelihood` (PR #245).
+
+    Uses unwrap's built-in chain-by-chain draw chunking (`chunk=250`) to bound
+    Bambi's peak working memory while staying bit-identical to full-array LOO.
+    """
+    if not force and cache_path is not None and cache_path.exists():
+        with cache_path.open("rb") as fh:
+            return pickle.load(fh)
+
+    idata_ll = graph_log_likelihood(idata, model, chunk=draw_chunk)
     elpd_i, pk, loo_obj = loo_pointwise(idata_ll, var_name=y_col)
+    del idata_ll
+    gc.collect()
+
     pk_rep = pareto_k_report(pk, threshold=0.7)
-    return {
+    out = {
         "model": label,
         "elpd_i": elpd_i,
         "pareto_k": pk,
@@ -882,6 +937,11 @@ def compute_trial_loo(
         "n_k_gt_10": int(np.sum(pk > 1.0)),
         "max_k": float(pk_rep["max_k"]),
     }
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with cache_path.open("wb") as fh:
+            pickle.dump(out, fh)
+    return out
 
 
 def compare_trial_loo(loo_dict: dict[str, dict[str, Any]], family: str = "vonmises") -> pd.DataFrame:
@@ -1325,6 +1385,26 @@ def halton_normal_mat(M: int, dim: int) -> np.ndarray:
     return out
 
 
+def _jax_has_accelerator() -> bool:
+    """Return True iff JAX is importable and has at least one GPU or TPU device."""
+    try:
+        import jax
+
+        return any(d.platform in ("gpu", "tpu") for d in jax.devices())
+    except Exception:
+        return False
+
+
+def _resolve_loio_backend(backend: str) -> str:
+    """Resolve 'auto' -> 'jax' when a GPU/TPU is present, else 'numpy' (threaded CPU)."""
+    b = str(backend).lower()
+    if b == "auto":
+        return "jax" if _jax_has_accelerator() else "numpy"
+    if b not in ("jax", "numpy"):
+        raise ValueError(f"Unknown loio backend {backend!r}; expected 'auto', 'jax', or 'numpy'.")
+    return b
+
+
 def _loio_slice_worker(
     y: np.ndarray,
     group: np.ndarray,
@@ -1339,7 +1419,7 @@ def _loio_slice_worker(
     n_nodes: int,
     chunk: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Top-level picklable worker for multi-core adaptive LOIO across draw slices."""
+    """Worker for threaded CPU adaptive LOIO across draw slices."""
     return group_marginal_log_likelihood(
         y,
         group,
@@ -1353,6 +1433,7 @@ def _loio_slice_worker(
         method=method,
         n_nodes=n_nodes,
         chunk=chunk,
+        backend="numpy",
     )
 
 
@@ -1371,11 +1452,43 @@ def _parallel_group_marginal_ll(
     n_nodes: int = 7,
     chunk: int = 64,
     n_jobs: int = 15,
+    backend: str = "auto",
+    float32: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Call `unwrap.inference.group_marginal_log_likelihood` across up to 15 CPU cores."""
+    """Call `unwrap.inference.group_marginal_log_likelihood` with PR #239 JAX or 15-thread CPU.
+
+    * `backend="jax"` (or `backend="auto"` with GPU/TPU) delegates directly to
+      unwrap's JAX backend (`unwrap._loio_jax`), which JIT-compiles once and
+      streams draw batches on the device.
+    * `backend="numpy"` (or `backend="auto"` on CPU-only hosts) partitions
+      draws across up to `n_jobs` (default 15) OS threads via `prefer="threads"`:
+      NumPy/SciPy C ufuncs (`i0e`, `i1e`, `einsum`, `eigh`, `add.reduceat`)
+      release the GIL, giving full multi-core speed with zero process-spawn or
+      PyMC/PyTensor re-import overhead.
+    """
+    resolved = _resolve_loio_backend(backend)
     S = mu.shape[0]
-    n_workers = min(int(n_jobs), max(1, os.cpu_count() or 1), max(1, S // 64))
-    if n_workers <= 1 or S < 256:
+    if resolved == "jax":
+        jax_chunk = max(int(chunk), 64 if concentration_slopes else 256)
+        return group_marginal_log_likelihood(
+            y,
+            group,
+            mu,
+            eta,
+            direction_kappa=direction_kappa,
+            direction_sigma=direction_sigma,
+            concentration_sigma=concentration_sigma,
+            concentration_slopes=concentration_slopes,
+            kappa_link=kappa_link,
+            method=method,
+            n_nodes=n_nodes,
+            chunk=jax_chunk,
+            backend="jax",
+            float32=float32,
+        )
+
+    n_workers = min(int(n_jobs), max(1, os.cpu_count() or 1), max(1, S // 32))
+    if n_workers <= 1 or S < 128:
         return group_marginal_log_likelihood(
             y,
             group,
@@ -1389,6 +1502,7 @@ def _parallel_group_marginal_ll(
             method=method,
             n_nodes=n_nodes,
             chunk=chunk,
+            backend="numpy",
         )
 
     splits = [idx for idx in np.array_split(np.arange(S), n_workers) if idx.size > 0]
@@ -1415,7 +1529,7 @@ def _parallel_group_marginal_ll(
                 chunk,
             )
         )
-    parts = Parallel(n_jobs=n_workers, prefer="processes")(tasks)
+    parts = Parallel(n_jobs=n_workers, prefer="threads")(tasks)
     ll = np.vstack([p[0] for p in parts])
     labels = parts[0][1]
     return ll, labels
@@ -1438,13 +1552,15 @@ def compute_loio_vonmises(
     cache_path: Path | None = None,
     force: bool = False,
     n_jobs: int = 15,
+    backend: str = "auto",
+    float32: bool = False,
 ) -> dict[str, Any]:
-    """Leave-One-Individual-Out PSIS-LOIO using unwrap's PR #227 & #234 engine.
+    """Leave-One-Individual-Out PSIS-LOIO using unwrap PR #227/#234/#239 engine.
 
     Uses `unwrap.inference.group_marginal_log_likelihood(..., method="adaptive")`
     with closed-form VonMises `direction_kappa`, `concentration_sigma`, and
-    `concentration_slopes` (parallelized across draw slices via threads when
-    random slopes are present; 100% identical to `unwrap.inference.loo_group_marginal`).
+    `concentration_slopes`, dispatched to either unwrap's JAX backend (PR #239)
+    or 15-thread GIL-releasing NumPy on CPU.
     """
     if not force and cache_path is not None and cache_path.exists():
         with cache_path.open("rb") as fh:
@@ -1513,6 +1629,7 @@ def compute_loio_vonmises(
     mu_flat = mu_pop.reshape(S, -1)
     eta_flat = eta_pop.reshape(S, -1)
 
+    resolved_backend = _resolve_loio_backend(backend)
     ll, anim_labels_arr = _parallel_group_marginal_ll(
         y,
         groups,
@@ -1525,8 +1642,10 @@ def compute_loio_vonmises(
         kappa_link="softplus",
         method=method,
         n_nodes=n_nodes,
-        chunk=64 if slopes_flat else 256,
+        chunk=16 if len(slopes_flat) >= 3 else (32 if slopes_flat else 64),
         n_jobs=n_jobs,
+        backend=resolved_backend,
+        float32=float32,
     )
     ll_da = xr.DataArray(
         ll.reshape(nc, nd, anim_labels_arr.size),
@@ -1574,8 +1693,10 @@ def compute_loio_vonmises(
                 kappa_link="softplus",
                 method=method,
                 n_nodes=n_nodes,
-                chunk=64 if sub_slopes else 256,
+                chunk=32 if sub_slopes else 64,
                 n_jobs=n_jobs,
+                backend=resolved_backend,
+                float32=float32,
             )
             for j, a_lbl in enumerate(sub_labels):
                 gi = anim_to_idx[str(a_lbl)]
@@ -1584,8 +1705,9 @@ def compute_loio_vonmises(
                     elpd_ic.loc[str(a_lbl), lvl] = float(logsumexp(log_w[:, gi] + ll_cg))
 
     dt = time.perf_counter() - t0
+    b_tag = f"{resolved_backend}{'/f32' if (resolved_backend == 'jax' and float32) else ''}"
     print(
-        f"  Adaptive PSIS-LOIO [{label}] in {dt:.2f} s: "
+        f"  Adaptive PSIS-LOIO [{label}] ({b_tag}) in {dt:.2f} s: "
         f"ELPD={res.elpd:.2f} (SE={res.se:.2f}), max_k={res.pareto_k.max():.3f}, "
         f"k>0.7: {res.needs_refit.size}/{res.groups.size}"
     )
@@ -1624,6 +1746,7 @@ def compute_loio_beta(
     n_sess_gh: int = 5,
     cache_path: Path | None = None,
     force: bool = False,
+    n_jobs: int = 15,
 ) -> dict[str, Any]:
     """Nested Individual PSIS-LOIO for Hierarchical Beta models (Family 1 AGL)."""
     if not force and cache_path is not None and cache_path.exists():
@@ -1637,6 +1760,10 @@ def compute_loio_beta(
         )
         return cached
     t0 = time.perf_counter()
+    try:
+        set_num_threads(max(1, min(int(n_jobs), get_num_threads())))
+    except Exception:
+        pass
     pred_pop = model.predict(
         idata, kind="response_params", include_group_specific=False, inplace=False
     )
