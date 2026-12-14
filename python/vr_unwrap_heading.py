@@ -1501,13 +1501,14 @@ def _fit_one_cue_worker(
     chains: int,
     cores_per_model: int,
     force_refit: bool,
+    sampler: str = "nutpie",
 ) -> dict[str, Any]:
     """Top-level picklable worker to build, fit/load, and gate-check one cue model."""
     m, circ_v, ycol, slopes = build_cue_model(nm, df)
     idata = fit_or_load_bambi(
         nm, m, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=d_hash,
         seed=SEED + soff, draws=draws, tune=tune, chains=chains, cores=cores_per_model,
-        target_accept=ta, force_refit=force_refit,
+        target_accept=ta, sampler=sampler, force_refit=force_refit,
     )
     dg = check_gates(idata, nm, circ_var_names=circ_v, family="vonmises")
     return {"name": nm, "y_col": ycol, "slopes": slopes, "diag": dg}
@@ -1524,6 +1525,7 @@ def run_pipeline(
     verify_raw_csv: bool = True,
     apply_auto_qc: bool = True,
     n_jobs: int = 15,
+    sampler: str = "nutpie",
     loio_backend: str = "auto",
     loio_float32: bool = False,
     selection_kwargs: dict[str, Any] | None = None,
@@ -1563,13 +1565,13 @@ def run_pipeline(
 
     # Core model suite: (name, target_accept, seed_offset, draws, tune)
     core_specs = [
-        ("B_full",       TARGET_ACCEPT, 0,   DRAWS, TUNE),
+        ("B_full",       TARGET_ACCEPT, 0,   3000,  2000),
         ("B_main",       TARGET_ACCEPT, 11,  3000,  2000),
         ("B_rslope",     0.94,          40,  DRAWS, TUNE),
         ("B_tod",        TARGET_ACCEPT, 12,  3000,  2000),
         ("B_base",       TARGET_ACCEPT, 151, DRAWS, TUNE),
-        ("A_simp",       TARGET_ACCEPT, 20,  DRAWS, TUNE),
-        ("A_base",       TARGET_ACCEPT, 152, DRAWS, TUNE),
+        ("A_simp",       TARGET_ACCEPT, 20,  3000,  2000),
+        ("A_base",       TARGET_ACCEPT, 152, 3000,  2000),
         ("A_axial",      TARGET_ACCEPT, 30,  DRAWS, TUNE),
         ("A_axial_base", TARGET_ACCEPT, 31,  DRAWS, TUNE),
     ]
@@ -1583,20 +1585,22 @@ def run_pipeline(
     # Run up to 3 models concurrently x 4 chains each (<= 12 cores, well within 15-core budget)
     from joblib import Parallel, delayed
 
-    n_concurrent = min(3, max(1, int(n_jobs) // CHAINS))
+    # On GPU samplers (numpyro/blackjax), run models sequentially so vectorized
+    # chains saturate the single GPU without VRAM contention.
+    n_concurrent = 1 if sampler in ("numpyro", "blackjax") else min(3, max(1, int(n_jobs) // CHAINS))
     cores_per_model = min(CHAINS, max(1, int(n_jobs) // n_concurrent))
-    print(f"Fitting {len(core_specs)} core models ({n_concurrent} concurrent x {cores_per_model} chains)...")
+    print(f"Fitting {len(core_specs)} core models (sampler={sampler}, {n_concurrent} concurrent x {cores_per_model} chains)...")
 
     if n_concurrent > 1:
         core_out = Parallel(n_jobs=n_concurrent, prefer="processes")(
             delayed(_fit_one_cue_worker)(
-                nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit
+                nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit, sampler
             )
             for nm, ta, soff, drw, tun in core_specs
         )
     else:
         core_out = [
-            _fit_one_cue_worker(nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit)
+            _fit_one_cue_worker(nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit, sampler)
             for nm, ta, soff, drw, tun in core_specs
         ]
 
@@ -1626,13 +1630,13 @@ def run_pipeline(
         if n_concurrent > 1:
             seq_out = Parallel(n_jobs=min(n_concurrent, len(seq_specs)), prefer="processes")(
                 delayed(_fit_one_cue_worker)(
-                    nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit
+                    nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit, sampler
                 )
                 for nm, ta, soff in seq_specs
             )
         else:
             seq_out = [
-                _fit_one_cue_worker(nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit)
+                _fit_one_cue_worker(nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit, sampler)
                 for nm, ta, soff in seq_specs
             ]
         for item in seq_out:
@@ -1858,7 +1862,7 @@ def run_pipeline(
             sid = fit_or_load_bambi(
                 snm, sm, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=shash,
                 seed=SEED + soff, draws=DRAWS, tune=TUNE, chains=CHAINS, cores=CORES_MCMC,
-                target_accept=TARGET_ACCEPT, force_refit=force_refit,
+                target_accept=TARGET_ACCEPT, sampler=sampler, force_refit=force_refit,
             )
             sdg = check_gates(sid, snm, circ_var_names=scirc, family="vonmises")
             s_diags.append(sdg["summary"])
@@ -1934,7 +1938,7 @@ def run_pipeline(
                 cid = fit_or_load_bambi(
                     nm, cm, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=c22_hash,
                     seed=SEED + soff, draws=DRAWS, tune=TUNE, chains=CHAINS, cores=CORES_MCMC,
-                    target_accept=ta, force_refit=force_refit,
+                    target_accept=ta, sampler=sampler, force_refit=force_refit,
                 )
                 cdg = check_gates(cid, nm, circ_var_names=ccirc, family="vonmises")
                 c22_diags.append(cdg["summary"])
@@ -2016,6 +2020,7 @@ def main() -> None:
         verify_raw_csv=not args.skip_raw_verify,
         apply_auto_qc=not args.no_auto_qc,
         n_jobs=args.cores,
+        sampler=args.sampler,
         loio_backend=args.loio_backend,
         loio_float32=args.loio_float32,
         selection_kwargs=sel_kw,

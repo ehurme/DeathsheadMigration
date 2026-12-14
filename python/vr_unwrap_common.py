@@ -25,6 +25,8 @@ from typing import Any
 import arviz as az
 import bambi as bmb
 import matplotlib as mpl
+if sys.platform != "win32" and not os.environ.get("DISPLAY"):
+    mpl.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import nutpie
@@ -238,6 +240,8 @@ def resolve_raw_vr_dir(preferred: str | Path | None = None, experiment: str = "m
         Path(os.environ.get("USERPROFILE", "")),
         Path("C:/Users/Edward"),
         Path("C:/Users/ehurme"),
+        Path("/mnt/c/Users/Edward"),
+        Path("/mnt/c/Users/ehurme"),
     ]
     subpaths = (
         [
@@ -323,6 +327,16 @@ def add_selection_cli_args(parser: Any) -> None:
         "--no-auto-qc",
         action="store_true",
         help="Skip automated prop_flying/stops/duration QC (use when externally QC-filtered).",
+    )
+    parser.add_argument(
+        "--sampler",
+        type=str,
+        choices=["nutpie", "numpyro", "blackjax"],
+        default="nutpie",
+        help=(
+            "MCMC NUTS sampler: 'nutpie' (CPU Rust/Numba, low-rank adaptation), "
+            "'numpyro' or 'blackjax' (JAX GPU-accelerated when CUDA is available)."
+        ),
     )
     parser.add_argument(
         "--loio-backend",
@@ -698,9 +712,10 @@ def fit_or_load_bambi(
     cores: int = 4,
     target_accept: float = 0.90,
     adaptation: str = "low_rank",
+    sampler: str = "nutpie",
     force_refit: bool = False,
 ) -> az.InferenceData:
-    """Fit a Bambi/PyMC model using nutpie (or load validated NetCDF cache)."""
+    """Fit a Bambi/PyMC model using nutpie (CPU) or numpyro/blackjax (JAX GPU)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     nc_path = cache_dir / f"{prefix}_{name}.nc"
     meta_path = cache_dir / f"{prefix}_{name}.meta.json"
@@ -712,7 +727,7 @@ def fit_or_load_bambi(
         "tune": int(tune),
         "chains": int(chains),
         "target_accept": float(target_accept),
-        "adaptation": adaptation,
+        "adaptation": adaptation if sampler == "nutpie" else sampler,
         "formula": str(model.formula),
     }
 
@@ -739,23 +754,50 @@ def fit_or_load_bambi(
         )
     ]
 
-    print(
-        f"Fitting {name} with nutpie (chains={chains}, tune={tune}, draws={draws}, "
-        f"target_accept={target_accept:.2f}, adaptation={adaptation})..."
-    )
     t0 = time.perf_counter()
-    compiled = nutpie.compile_pymc_model(pm_model, var_names=keep)
-    idata = nutpie.sample(
-        compiled,
-        draws=draws,
-        tune=tune,
-        chains=chains,
-        cores=cores,
-        seed=seed,
-        target_accept=target_accept,
-        adaptation=adaptation,
-        progress_bar=False,
-    )
+    if sampler == "nutpie":
+        print(
+            f"Fitting {name} with nutpie (chains={chains}, tune={tune}, draws={draws}, "
+            f"target_accept={target_accept:.2f}, adaptation={adaptation})..."
+        )
+        compiled = nutpie.compile_pymc_model(pm_model, var_names=keep)
+        idata = nutpie.sample(
+            compiled,
+            draws=draws,
+            tune=tune,
+            chains=chains,
+            cores=cores,
+            seed=seed,
+            target_accept=target_accept,
+            adaptation=adaptation,
+            progress_bar=False,
+        )
+    elif sampler in ("numpyro", "blackjax"):
+        import jax
+
+        jax.config.update("jax_enable_x64", True)
+        has_gpu = any(d.platform in ("gpu", "tpu") for d in jax.devices())
+        dev_str = ",".join(f"{d.platform}:{d.id}" for d in jax.devices())
+        chain_method = "vectorized" if has_gpu else "parallel"
+        print(
+            f"Fitting {name} with {sampler} on JAX [{dev_str}] "
+            f"(chains={chains}, chain_method={chain_method}, tune={tune}, draws={draws}, "
+            f"target_accept={target_accept:.2f})..."
+        )
+        idata = pm.sample(
+            draws=draws,
+            tune=tune,
+            chains=chains,
+            random_seed=seed,
+            target_accept=target_accept,
+            nuts_sampler=sampler,
+            nuts={"chain_method": chain_method},
+            model=pm_model,
+            var_names=keep,
+            progressbar=False,
+        )
+    else:
+        raise ValueError(f"Unknown sampler {sampler!r}; expected 'nutpie', 'numpyro', or 'blackjax'.")
     dt = time.perf_counter() - t0
     div = int(idata.sample_stats.diverging.sum())
     print(f"  Finished {name} in {dt:.1f} s (divergences={div})")

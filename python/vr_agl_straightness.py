@@ -773,6 +773,7 @@ def run_pipeline(
     filter_complete: bool = True,
     apply_auto_qc: bool = True,
     n_jobs: int = 15,
+    sampler: str = "nutpie",
     loio_backend: str = "auto",
     loio_float32: bool = False,
     selection_kwargs: dict[str, Any] | None = None,
@@ -825,6 +826,7 @@ def run_pipeline(
             chains=CHAINS,
             cores=CORES,
             target_accept=spec["ta"],
+            sampler=sampler,
             force_refit=force_refit,
         )
         idatas[nm] = idata
@@ -1271,6 +1273,7 @@ def main() -> None:
         filter_complete=not args.all_animals,
         apply_auto_qc=not args.no_auto_qc,
         n_jobs=args.cores,
+        sampler=args.sampler,
         loio_backend=args.loio_backend,
         loio_float32=args.loio_float32,
         selection_kwargs=sel_kw,
