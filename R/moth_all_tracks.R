@@ -51,23 +51,8 @@ source("../SigfoxTagPrep/R/pressure_to_altitude_m.R")
 source("../SigfoxTagPrep/R/scan_night_wind_profile.R")
 source("../SigfoxTagPrep/R/lagerveld_flight_profile.R")
 source("../SigfoxTagPrep/R/extract_elevation_segments.R")
-
-save_plot_retry <- function(filename, plot, ..., max_tries = 6, wait_s = 3) {
-  for (attempt in seq_len(max_tries)) {
-    ok <- tryCatch({ ggsave(filename, plot, ...); TRUE },
-                   error = function(e) {
-                     if (attempt == max_tries) stop(e)
-                     message("  ", basename(filename), " locked (attempt ", attempt,
-                             "/", max_tries, "), retrying in ", wait_s, "s")
-                     Sys.sleep(wait_s)
-                     FALSE
-                   })
-    if (ok) break
-  }
-}
-
-safe_min <- function(x) if (all(is.na(x))) NA_real_ else min(x, na.rm = TRUE)
-safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+# min_displacement_km, SSW_MIN/MAX, vmp/vmr, safe_min/max, save_plot_retry
+source("R/shared.R")
 
 ## ---- Config ------------------------------------------------------------
 dropbox_moths <- "../../../Dropbox/MPI/Moths"
@@ -79,26 +64,13 @@ map_dir       <- file.path(dropbox_moths, "Plots/AllTracks")
 out_dir       <- file.path(dropbox_moths, "Plots/WindProfile_all/")
 for (d in c(map_dir, out_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
 
-# MPI network share unreachable off-network. Local copy pulled via CDS API
-# instead (SigfoxTagPrep/python/download_era5.py + era5_config_moths_scoped.json
-# -> D:/ERA5_EnvData), scoped to Aug-Nov 2024-2026 and the same bbox as the
-# full network-share archive — same file layout annotate_era5() expects, full
-# 9-level pressure resolution (unlike the GEE fallback, which only has 500/850
-# hPa). Switch back to the UNC path below if the network share becomes
-# reachable again.
-# era5_dir <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
-era5_dir <- "D:/ERA5_EnvData"
+# Prefer local ERA5 mirror (D:/ERA5_EnvData — much faster than reading GRIBs
+# over SMB); fall back to the MPI network share if the local mirror is absent.
+era5_local <- "D:/ERA5_EnvData"
+era5_share <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
+era5_dir   <- if (dir.exists(era5_local)) era5_local else era5_share
+message("Using ERA5 directory: ", era5_dir)
 p_levels <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
-
-# Acherontia atropos: Vmp ~ 4.5 m/s (Dreyer et al. 2021), Vmr = Vmp × 3^(1/4)
-vmp_use <- 4.5
-vmr_use <- vmp_use * 3^(1/4)
-vmp_sd  <- 1.0
-vmr_sd  <- 1.1
-
-min_displacement_km <- 50      # candidate migration night, as in moth_move2.R
-SSW_MIN <- 157.5               # SSE }
-SSW_MAX <- 247.5               # WSW } broadly SSW window for "migrant"
 
 # ERA5 annotation is cached per tag year, separately from moth_move2.R's
 # caches (different columns). Delete a year's file to re-annotate it, e.g.
@@ -476,7 +448,14 @@ annotate_year <- function(yr) {
   cache_file <- file.path(cache_dir, paste0("all_era5_annotated_", yr, ".rds"))
   if (file.exists(cache_file)) {
     message("  Loading ERA5 annotation from cache [", basename(cache_file), "]")
-    return(readRDS(cache_file))
+    cached <- readRDS(cache_file)
+    # new exports add candidate nights the cache doesn't have
+    if (!setequal(paste(cached$individual_local_identifier, cached$timestamp),
+                  paste(m_mig$individual_local_identifier, m_mig$timestamp)))
+      warning("Cached ERA5 annotation for ", yr, " does not match the current ",
+              "candidate-night fixes (", nrow(cached), " cached vs ", nrow(m_mig),
+              "). Delete ", cache_file, " to re-annotate.")
+    return(cached)
   }
   # heading comes from lon_prev / lat_prev, computed on the full track above
   annotated <- annotate_era5(
@@ -816,19 +795,22 @@ if (nrow(mig_fixes) > 0) {
 
     # Is observed wind support greater than random?
     # Report both night-level and individual-mean paired tests (avoids pseudoreplication).
-    if (sum(complete.cases(ws_night$ws_flight, ws_night$ws_null)) >= 3) {
+    # n = complete pairs only: wilcox.test drops pairs with an NA
+    n_night_pairs <- sum(complete.cases(ws_night$ws_flight, ws_night$ws_null))
+    if (n_night_pairs >= 3) {
       wt <- wilcox.test(ws_night$ws_flight, ws_night$ws_null, paired = TRUE, alternative = "greater")
       message(sprintf("Wilcoxon signed-rank (nights, observed > random): V = %.0f, p = %.4f, n = %d nights",
-                      wt$statistic, wt$p.value, nrow(ws_night)))
+                      wt$statistic, wt$p.value, n_night_pairs))
     }
     ws_indiv <- ws_night |>
       group_by(individual_local_identifier) |>
       summarise(ws_flight = mean(ws_flight, na.rm = TRUE),
                 ws_null   = mean(ws_null,   na.rm = TRUE), .groups = "drop")
-    if (sum(complete.cases(ws_indiv$ws_flight, ws_indiv$ws_null)) >= 3) {
+    n_indiv_pairs <- sum(complete.cases(ws_indiv$ws_flight, ws_indiv$ws_null))
+    if (n_indiv_pairs >= 3) {
       wt_ind <- wilcox.test(ws_indiv$ws_flight, ws_indiv$ws_null, paired = TRUE, alternative = "greater")
       message(sprintf("Wilcoxon signed-rank (individuals, observed > random): V = %.0f, p = %.4f, n = %d individuals",
-                      wt_ind$statistic, wt_ind$p.value, nrow(ws_indiv)))
+                      wt_ind$statistic, wt_ind$p.value, n_indiv_pairs))
     }
   }
 }

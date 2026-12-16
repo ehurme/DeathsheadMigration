@@ -17,11 +17,11 @@ library(terra)
 library(tidyterra)
 
 # ── Config ────────────────────────────────────────────────────────────────────
-vr_file <- "C:/Users/ehurme/Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData/20261203_184052/20261203_184052_Choice_Jaman_VR1_.csv"
-# vr_file <- "C:/Users/ehurme/Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData/20261202_173444/20261202_173444_Choice_VR1_.csv"
-config <- "C:/Users/ehurme/Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData/20261202_173444/AnimalMetadata.json"
-# vr_file <- "C:/Users/ehurme/Downloads/20261130_175814_Choice_Jaman_VR1_.csv"
-# other session: "C:/Users/ehurme/Downloads/20261130_175814_Choice_Jaman_VR2_.csv"
+vr_file <- file.path(Sys.getenv("USERPROFILE"), "Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData/20261203_184052/20261203_184052_Choice_Jaman_VR1_.csv")
+# vr_file <- file.path(Sys.getenv("USERPROFILE"), "Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData/20261202_173444/20261202_173444_Choice_VR1_.csv")
+config <- file.path(Sys.getenv("USERPROFILE"), "Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData/20261202_173444/AnimalMetadata.json")
+# vr_file <- file.path(Sys.getenv("USERPROFILE"), "Downloads/20261130_175814_Choice_Jaman_VR1_.csv")
+# other session: file.path(Sys.getenv("USERPROFILE"), "Downloads/20261130_175814_Choice_Jaman_VR2_.csv")
 
 # Trial to look at in detail. Long flights noted so far:
 #   VR1: step 1, trial 15 (13 km displacement)

@@ -16,13 +16,19 @@ source("../SigfoxTagPrep/R/pressure_to_altitude_m.R")
 source("../SigfoxTagPrep/R/scan_night_wind_profile.R")
 source("../SigfoxTagPrep/R/lagerveld_flight_profile.R")
 source("../SigfoxTagPrep/R/extract_elevation_segments.R")
+source("R/shared.R")   # thresholds, flight speeds, safe_min/max, save_plot_retry
 
 # ── 0. Load ───────────────────────────────────────────────────────────────────
-moths <- import_nanofox_movebank(study_id = 4588350807)
-m <- moths$full; ml <- moths$location; md <- moths$daily
-save(moths, m, ml, md,
-     file = "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260828.robj")
-load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260828.robj")
+# Downloads only when the snapshot is missing, so a full run never overwrites
+# a dated snapshot with newer data. For a new download, change the date here
+# (and in the scripts that load this snapshot).
+snapshot_file <- "../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260828.robj"
+if (!file.exists(snapshot_file)) {
+  moths <- import_nanofox_movebank(study_id = 4588350807)
+  m <- moths$full; ml <- moths$location; md <- moths$daily
+  save(moths, m, ml, md, file = snapshot_file)
+}
+load(snapshot_file)
 
 # Great-circle initial bearing, degrees CW from N
 bearing_gc <- function(lon1, lat1, lon2, lat2) {
@@ -31,9 +37,6 @@ bearing_gc <- function(lon1, lat1, lon2, lat2) {
   (atan2(sin(dl) * cos(phi2),
          cos(phi1)*sin(phi2) - sin(phi1)*cos(phi2)*cos(dl)) / r) %% 360
 }
-
-safe_min <- function(x) if (all(is.na(x))) NA_real_ else min(x, na.rm = TRUE)
-safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
 
 # ── 1. Promote track attributes; add event-level deploy timestamp ──────────────
 # individual_local_identifier lives in event data; copy to track data so
@@ -96,7 +99,7 @@ res_serial <- scan_tracks(
   # tags = test_tag,
   parallel = TRUE,
   workers = 4,
-  overwrite = TRUE,
+  overwrite = FALSE,   # skip existing PNGs; set TRUE after the data or plot code change
   out_dir = "../../../Dropbox/MPI/Moths/Plots/ScanTrack/",
   elev_z = 5
 )
@@ -151,8 +154,7 @@ plot(m$tag_fell_off, m$tinyfox_vedba_rate)
 
   
 # ── 3. Classify individuals via GMM on net displacement ───────────────────────
-SSW_MIN <- 157.5   # SSE  }
-SSW_MAX <- 247.5   # WSW  } broadly SSW window
+# SSW_MIN / SSW_MAX (broadly SSW heading window): R/shared.R
 
 indiv_summary <- ml |>
   sf::st_drop_geometry() |>
@@ -400,14 +402,9 @@ scan_tracks(bats_full = m,
 era5_dir <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
 p_levels  <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
 
-# Acherontia atropos: Vmp ~ 4.5 m/s (Dreyer et al. 2021), Vmr = Vmp × 3^(1/4)
-vmp_use <- 4.5
-vmr_use <- vmp_use * 3^(1/4)
-vmp_sd  <- 1.0
-vmr_sd  <- 1.1
+# vmp_use / vmr_use / vmp_sd / vmr_sd and min_displacement_km: R/shared.R
 out_dir <- "../../../Dropbox/MPI/Moths/Plots/WindProfile/"
-min_displacement_km <- 50 
-# TODO how do we define this threshold? 
+# TODO how do we define this threshold?
 # TODO what was the minimum migration distance in the Menz paper? 
 
 # Incremental cache: ERA5 annotation is the slow step (~minutes per year).
@@ -509,6 +506,11 @@ if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
     message("  [3/4] Loading ERA5 annotation from cache")
     annotated <- readRDS(cache_file)
     message("        ", nrow(annotated), " rows  [", basename(cache_file), "]")
+    if (!setequal(paste(annotated$individual_local_identifier, annotated$timestamp),
+                  paste(ml_mig$individual_local_identifier, ml_mig$timestamp)))
+      warning("Cached ERA5 annotation for ", yr_label, " does not match the current ",
+              "candidate-night fixes (", nrow(annotated), " cached vs ", nrow(ml_mig),
+              "). Delete ", cache_file, " to re-annotate.")
   } else {
     message("  [3/4] ERA5 annotation")
     annotated <- annotate_era5(

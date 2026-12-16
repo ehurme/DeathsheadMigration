@@ -41,7 +41,7 @@ suppressPackageStartupMessages({
 # ── 0. Configuration & environment log ────────────────────────────────────────
 
 input_rds       <- "cache/vr_trials_summary.rds"
-raw_vr_dir      <- "C:/Users/ehurme/Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData"
+raw_vr_dir      <- file.path(Sys.getenv("USERPROFILE"), "Nextcloud/DeathsHeadHawkMoth/2026Season/Jaman/Selwyn RunData")
 cache_dir       <- "cache"
 plot_dir        <- file.path(cache_dir, "vr_plots", "unwrap")
 table_dir       <- file.path(plot_dir, "tables")

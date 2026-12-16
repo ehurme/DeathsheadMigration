@@ -34,20 +34,7 @@ library(patchwork)
 
 source("R/read_tagging_sheet.R")
 source("R/read_wildcloud_records.R")
-
-save_plot_retry <- function(filename, plot, ..., max_tries = 6, wait_s = 3) {
-  for (attempt in seq_len(max_tries)) {
-    ok <- tryCatch({ ggsave(filename, plot, ...); TRUE },
-                   error = function(e) {
-                     if (attempt == max_tries) stop(e)
-                     message("  ", basename(filename), " locked (attempt ", attempt,
-                             "/", max_tries, "), retrying in ", wait_s, "s")
-                     Sys.sleep(wait_s)
-                     FALSE
-                   })
-    if (ok) break
-  }
-}
+source("R/shared.R")   # save_plot_retry
 
 ## ---- Config ------------------------------------------------------------
 dropbox_moths <- "../../../Dropbox/MPI/Moths"
@@ -58,7 +45,7 @@ if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
 
 # One export per collaborator. Temporary: switch to Movebank once the tracks
 # are uploaded there. A tag appearing in more than one export is de-duplicated.
-wc_dir   <- "C:/Users/ehurme/Dropbox/MPI/Noctule/Plots/Fall26"
+wc_dir   <- "../../../Dropbox/MPI/Noctule/Plots/Fall26"   # relative, works on every user profile
 wc_files <- c(
   Bretolet = file.path(wc_dir, "Bretolet/9_28_2026_records_Bretolet.csv"),
   Jaman    = file.path(wc_dir, "Jaman/15_09_2026_records_Jaman.csv"),
@@ -101,7 +88,7 @@ message("  ", nrow(wc_messages), " messages (", sum(!is.na(wc_messages$lat)),
 
 ## ---- 1. Deployment metadata + firmware check ------------------------------
 meta <- read_tagging_sheet(meta_file, tz = deploy_tz, overrides = deploy_overrides) |>
-  filter(firmware != "CTT") |>
+  filter(firmware != "CTT" | is.na(firmware)) |>   # blank firmware: keep, not "missing from sheet"
   mutate(
     deploy_time_source = case_when(is.na(deploy_time) ~ "season_start",
                                    deploy_has_clock   ~ "sheet",

@@ -15,6 +15,7 @@ import math
 import os
 import pickle
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -719,16 +720,22 @@ def fit_or_load_bambi(
     cache_dir.mkdir(parents=True, exist_ok=True)
     nc_path = cache_dir / f"{prefix}_{name}.nc"
     meta_path = cache_dir / f"{prefix}_{name}.meta.json"
+    # str(model) lists formula, family, link, n and every prior, so a prior or
+    # family change refits; the hash covers every data column a formula names,
+    # so callers can't leave one (e.g. tod_sin1) out of data_hash.
+    model_str = str(model)
+    used_cols = [c for c in model.data.columns if re.search(rf"\b{re.escape(str(c))}\b", model_str)]
     meta_expected = {
         "name": name,
         "data_hash": data_hash,
+        "model_data_hash": dataframe_hash(model.data, used_cols),
         "seed": int(seed),
         "draws": int(draws),
         "tune": int(tune),
         "chains": int(chains),
         "target_accept": float(target_accept),
         "adaptation": adaptation if sampler == "nutpie" else sampler,
-        "formula": str(model.formula),
+        "model": model_str,
     }
 
     if not force_refit and nc_path.exists() and meta_path.exists():

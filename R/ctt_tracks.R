@@ -31,22 +31,7 @@ library(ggrepel)
 library(patchwork)
 
 source("R/read_tagging_sheet.R")
-
-# Dropbox locks files briefly while syncing right after a write, so
-# back-to-back ggsave() calls can hit "cannot open file". Retry through it.
-save_plot_retry <- function(filename, plot, ..., max_tries = 6, wait_s = 3) {
-  for (attempt in seq_len(max_tries)) {
-    ok <- tryCatch({ ggsave(filename, plot, ...); TRUE },
-                   error = function(e) {
-                     if (attempt == max_tries) stop(e)
-                     message("  ", basename(filename), " locked (attempt ", attempt,
-                             "/", max_tries, "), retrying in ", wait_s, "s")
-                     Sys.sleep(wait_s)
-                     FALSE
-                   })
-    if (ok) break
-  }
-}
+source("R/shared.R")   # min_displacement_km, save_plot_retry
 
 ## ---- Config ------------------------------------------------------------
 dropbox_moths <- "../../../Dropbox/MPI/Moths"
@@ -66,8 +51,7 @@ deploy_tz           <- "Europe/Berlin" # sheet times are local wall-clock; label
 max_conf            <- Inf  # drop fixes with conf above this. conf behaves like an error radius in m (verify with CTT)
 max_speed_ms        <- 20   # flag (not drop) steps implying a faster straight-line ground speed
 long_gap_h          <- 12   # steps longer than this are dashed: the path between the fixes is unknown
-min_displacement_km <- 50   # migration-night threshold, same rule as moth_move2.R / moth_ALAN_migration.R
-map_buffer_deg      <- 0.5  # padding around the overview map
+map_buffer_deg      <- 0.8  # padding around the overview map
 
 # Manual deployment times for tags whose sheet entry is date-only or wrong.
 # 573B8D0E has only an Excel date (2026-09-29) in the sheet, yet was detected
@@ -77,10 +61,17 @@ map_buffer_deg      <- 0.5  # padding around the overview map
 #   tibble(tag_id = "573B8D0E", deploy_time = as.POSIXct("2026-09-28 20:00", tz = deploy_tz))
 deploy_overrides <- tibble(tag_id = character(), deploy_time = as.POSIXct(character(), tz = deploy_tz))
 
+# Tags to exclude for now (Nantwich, UK captive-bred releases that moved little).
+# Remove tags from this vector to include them again.
+ignore_tags <- c(
+  "4FAB2C3D", "1BA1B976", "9B8268B9", # Nantwich release 3 (30 Sep)
+  "61EFBD4F", "69A9BAF5"              # Nantwich detections (5 Oct)
+)
+
 # CTT tags released but not (yet) on the tagging sheet. Values transcribed from
-# CTT's deployment table (DHM_deployment_table_upd021026.xlsx, inside the
-# Data/CTT/ export zip). Times are local wall-clock in each row's tz. Rows are
-# ignored once the tag appears on the sheet, so moving them there is safe.
+# CTT's deployment table (Data/CTT/DHM_deployment_table_upd021026.xlsx). Times
+# are local wall-clock in each row's tz. Rows are ignored once the tag appears
+# on the sheet, so moving them there is safe.
 ctt_extra_meta <- tribble(
   ~tag_id,    ~contact, ~sex, ~weight, ~release_local,     ~tz,             ~deploy_lat, ~deploy_lon,
   # Nantwich, UK, release 3 (tagged 29 Sep by D. Kishkinev, released by A. Pakhomov)
@@ -128,6 +119,12 @@ det <- det_raw |>
 message("  ", nrow(det_raw), " rows -> ", nrow(det), " unique fixes from ",
         n_distinct(det$tag_id), " tag(s)")
 
+if (length(ignored <- intersect(ignore_tags, det$tag_id))) {
+  message("  Ignoring ", sum(det$tag_id %in% ignored), " fixes from ",
+          length(ignored), " excluded tag(s): ", paste(ignored, collapse = ", "))
+  det <- det |> filter(!tag_id %in% ignore_tags)
+}
+
 ## ---- 1. Deployment metadata ---------------------------------------------
 # 573B8D0E has no deployment coordinates, so the reader falls back to its
 # capture site, which is also where it was first detected
@@ -136,17 +133,23 @@ meta <- read_tagging_sheet(meta_file, tz = deploy_tz, overrides = deploy_overrid
   select(tag_id, contact, sex, weight, weight_with_tag,
          deploy_time, deploy_has_clock, deploy_lat, deploy_lon)
 
-extra_used <- ctt_extra_meta |> filter(!tag_id %in% meta$tag_id)
+extra_used <- ctt_extra_meta |> filter(!tag_id %in% meta$tag_id, !tag_id %in% ignore_tags)
 if (nrow(extra_used)) {
   message("  Release data from ctt_extra_meta (not on tagging sheet): ",
           paste(extra_used$tag_id, collapse = ", "))
   meta <- bind_rows(meta, extra_used)
 }
+meta <- meta |> filter(!tag_id %in% ignore_tags)
 
 if (any(!meta$deploy_has_clock, na.rm = TRUE))
   warning("Date-only deployment time (local midnight used) for: ",
           paste(meta$tag_id[meta$deploy_has_clock %in% FALSE], collapse = ", "),
           ". Set the release time in deploy_overrides.")
+no_deploy_time <- meta$tag_id[is.na(meta$deploy_time)]
+if (length(no_deploy_time))
+  warning("No deployment time in the tagging sheet, so all detections are dropped for: ",
+          paste(no_deploy_time, collapse = ", "),
+          ". Fill in the sheet or deploy_overrides.")
 if (length(missing_meta <- setdiff(unique(det$tag_id), meta$tag_id)))
   warning("Detections without a CTT row in the tagging sheet (dropped): ",
           paste(missing_meta, collapse = ", "))
@@ -163,7 +166,7 @@ post_release <- det |>
   filter(timestamp >= deploy_time) |>
   distinct(tag_id) |>
   pull(tag_id)
-if (length(no_post <- setdiff(intersect(meta$tag_id, det$tag_id), post_release)))
+if (length(no_post <- setdiff(intersect(meta$tag_id, det$tag_id), c(post_release, no_deploy_time))))
   message("  Only pre-release detections (left out of tracks) for: ",
           paste(no_post, collapse = ", "))
 
@@ -343,10 +346,16 @@ save_plot_retry(file.path(out_dir, "ctt_overview_map.png"), p_map, width = 10, h
 max_days <- max(fixes$days_since_deploy)
 
 plot_tag_map <- function(tag) {
-  f   <- filter(fixes, tag_id == tag)
-  s   <- filter(segs, tag_id == tag)
-  pad <- max(0.01, 0.1 * max(diff(range(f$lon)), diff(range(f$lat))))
-  sm  <- filter(tag_summary, tag_id == tag)
+  f        <- filter(fixes, tag_id == tag)
+  s        <- filter(segs, tag_id == tag)
+  sm       <- filter(tag_summary, tag_id == tag)
+  # Square physical extent (accounting for cos(lat)) so narrow N-S or E-W
+  # tracks fill their panel cleanly without colliding subtitles or axis ticks.
+  lat_mid   <- mean(range(f$lat))
+  cos_lat   <- cos(lat_mid * pi / 180)
+  half_span <- max(0.02, max(diff(range(f$lat)), diff(range(f$lon)) * cos_lat) / 2 * 1.25)
+  xlim      <- mean(range(f$lon)) + c(-1, 1) * (half_span / cos_lat)
+  ylim      <- lat_mid + c(-1, 1) * half_span
 
   ggplot() +
     geom_sf(data = world, fill = "grey97", colour = "grey60", linewidth = 0.2) +
@@ -360,25 +369,42 @@ plot_tag_map <- function(tag) {
     geom_point(data = filter(f, is_deploy), aes(lon, lat), shape = 23, fill = "white", size = 3) +
     scale_colour_viridis_c(name = "Days since\nrelease", limits = c(0, max_days), option = "plasma") +
     scale_linetype_manual(values = gap_linetypes, name = "Gap between fixes", drop = FALSE) +
-    coord_sf(xlim = range(f$lon) + c(-pad, pad), ylim = range(f$lat) + c(-pad, pad), expand = FALSE) +
+    scale_x_continuous(n.breaks = 4) +
+    scale_y_continuous(n.breaks = 4) +
+    coord_sf(xlim = xlim, ylim = ylim, expand = FALSE) +
     annotation_scale(location = "bl", width_hint = 0.3, text_cex = 0.6, height = unit(0.15, "cm")) +
     labs(x = NULL, y = NULL, title = tag,
-         subtitle = sprintf("%d fix%s over %.1f d; %d km from release",
+         subtitle = sprintf("%d fix%s, %.1f d, %d km",
                             sm$n_fixes, if (sm$n_fixes == 1) "" else "es",
                             sm$days_tracked, sm$final_disp_km)) +
     theme_ctt +
-    theme(axis.text = element_text(size = 7))
+    theme(plot.title = element_text(size = 11, face = "bold"),
+          plot.subtitle = element_text(size = 8.5),
+          axis.text = element_text(size = 7))
 }
 
-p_tags <- wrap_plots(purrr::map(tags, plot_tag_map)) + plot_layout(guides = "collect")
+n_cols <- ceiling(sqrt(length(tags)))
+n_rows <- ceiling(length(tags) / n_cols)
+p_tags <- wrap_plots(purrr::map(tags, plot_tag_map), ncol = n_cols) + plot_layout(guides = "collect")
 p_tags
-save_plot_retry(file.path(out_dir, "ctt_individual_maps.png"), p_tags, width = 12, height = 10, dpi = 300)
+save_plot_retry(file.path(out_dir, "ctt_individual_maps.png"), p_tags,
+                width = 4 * n_cols + 1.5, height = 4.2 * n_rows, dpi = 300)
 
 ## ---- 9. Exploration panel -------------------------------------------------
-period_cols <- c("pre-release" = "grey70", day = "#E69F00", twilight = "#CC79A7", night = "#0072B2")
+period_cols <- c("pre-release" = "grey65", "no metadata" = "grey35",
+                 day = "#E69F00", twilight = "#CC79A7", night = "#0072B2")
+
+# Include detections from tags not yet on the tagging sheet on the diagnostic
+# timeline only (they remain excluded from tracks, summaries and move2 output).
+timeline_pts <- bind_rows(
+  filter(all_pts, !is_deploy) |> select(tag_id, timestamp, period),
+  det |>
+    filter(!tag_id %in% meta$tag_id) |>
+    transmute(tag_id, timestamp, period = "no metadata")
+)
 
 # When detections arrive: irregular, and biased to wherever phones are
-p_timeline <- ggplot(filter(all_pts, !is_deploy), aes(timestamp, tag_id)) +
+p_timeline <- ggplot(timeline_pts, aes(timestamp, tag_id)) +
   geom_point(aes(colour = period), size = 1.6, alpha = 0.8,
              position = position_jitter(height = 0.12, width = 0, seed = 1)) +
   geom_point(data = deploy_pts, shape = 124, size = 7) +
@@ -397,31 +423,42 @@ p_disp <- ggplot(segs) +
   labs(x = NULL, y = "Distance from release (km)", title = "Displacement") +
   theme_ctt
 
-p_gap <- ggplot(filter(fixes, !is.na(dt_h), dt_h > 0), aes(dt_h, fill = tag_id)) +
-  geom_histogram(bins = 30, colour = "white", linewidth = 0.2) +
-  geom_vline(xintercept = long_gap_h, linetype = "22") +
+# Per-tag distributions (instead of pooled histograms) so tags with hundreds of
+# stationary pings (e.g. 573B8D0E) do not swamp sparse tracks.
+p_gap <- ggplot(filter(fixes, !is.na(dt_h), dt_h > 0), aes(dt_h, tag_id, colour = tag_id)) +
+  geom_vline(xintercept = long_gap_h, linetype = "22", colour = "grey40") +
+  geom_point(alpha = 0.55, size = 1.3,
+             position = position_jitter(height = 0.18, width = 0, seed = 1)) +
+  stat_summary(fun = median, geom = "point", shape = 124, size = 5, colour = "black") +
   scale_x_log10(breaks = c(1/60, 0.1, 1, 6, 24, 72),
-                labels = c("1 min", "6 min", "1 h", "6 h", "1 d", "3 d")) +
-  scale_fill_manual(values = tag_cols, guide = "none") +
-  labs(x = "Time since previous fix", y = "Fixes", title = "Gaps between fixes") +
+                labels = c("1m", "6m", "1h", "6h", "1d", "3d")) +
+  scale_colour_manual(values = tag_cols, guide = "none") +
+  labs(x = "Time since previous fix", y = NULL, title = "Gaps between fixes") +
   theme_ctt
 
-p_sunset <- ggplot(filter(all_pts, !pre_deploy, !is_deploy), aes(hours_since_sunset, fill = tag_id)) +
-  geom_histogram(binwidth = 1, boundary = 0, colour = "white", linewidth = 0.2) +
-  geom_vline(xintercept = 0, linetype = "22") +
-  scale_fill_manual(values = tag_cols, guide = "none") +
-  labs(x = "Hours since sunset", y = "Fixes", title = "Time of detection") +
-  theme_ctt
+p_sunset <- ggplot(filter(all_pts, !pre_deploy, !is_deploy),
+                   aes(hours_since_sunset, tag_id, colour = tag_id)) +
+  geom_vline(xintercept = 0, linetype = "22", colour = "grey40") +
+  geom_point(alpha = 0.55, size = 1.3,
+             position = position_jitter(height = 0.18, width = 0, seed = 1)) +
+  stat_summary(fun = median, geom = "point", shape = 124, size = 5, colour = "black") +
+  scale_colour_manual(values = tag_cols, guide = "none") +
+  labs(x = "Hours since sunset", y = NULL, title = "Time of detection") +
+  theme_ctt +
+  theme(axis.text.y = element_blank())
 
-p_conf <- ggplot(filter(fixes, !is_deploy), aes(conf, fill = tag_id)) +
-  geom_histogram(bins = 25, colour = "white", linewidth = 0.2) +
-  geom_vline(xintercept = median(fixes$conf, na.rm = TRUE), linetype = "22") +
-  scale_fill_manual(values = tag_cols, guide = "none") +
-  labs(x = "conf (assumed error radius, m)", y = "Fixes", title = "Fix precision") +
-  theme_ctt
+p_conf <- ggplot(filter(fixes, !is_deploy), aes(conf, tag_id, colour = tag_id)) +
+  geom_vline(xintercept = median(fixes$conf, na.rm = TRUE), linetype = "22", colour = "grey40") +
+  geom_point(alpha = 0.55, size = 1.3,
+             position = position_jitter(height = 0.18, width = 0, seed = 1)) +
+  stat_summary(fun = median, geom = "point", shape = 124, size = 5, colour = "black") +
+  scale_colour_manual(values = tag_cols, guide = "none") +
+  labs(x = "conf (assumed error radius, m)", y = NULL, title = "Fix precision") +
+  theme_ctt +
+  theme(axis.text.y = element_blank())
 
 p_explore <- p_timeline / p_disp / (p_gap | p_sunset | p_conf) +
-  plot_layout(heights = c(1, 1.2, 1))
+  plot_layout(heights = c(1.1, 1.2, 1))
 p_explore
 save_plot_retry(file.path(out_dir, "ctt_exploration.png"), p_explore, width = 13, height = 12, dpi = 300)
 

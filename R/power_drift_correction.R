@@ -61,8 +61,9 @@ out_dir   <- file.path(dropbox_moths, "Plots/PowerAnalysis")
 cache_dir <- "cache"
 for (d in c(out_dir, cache_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
 
-# Night classification (min_disp_km matches min_displacement_km in moth_move2.R)
-min_disp_km      <- 50
+# Night classification
+source("R/shared.R")
+min_disp_km      <- min_displacement_km
 min_straightness <- 0.7
 disp_grid_km     <- c(20, 30, 50, 75, 100)
 straight_grid    <- c(0, 0.5, 0.7, 0.8, 0.9)

@@ -21,26 +21,11 @@ library(amt)
 
 set.seed(42)
 
-# Dropbox locks files briefly while syncing/hashing right after a write, so a
-# ggsave() immediately after a previous one into the same synced folder can
-# hit "cannot open file". Retry through the transient lock instead of failing.
-save_plot_retry <- function(filename, plot, ..., max_tries = 6, wait_s = 3) {
-  for (attempt in seq_len(max_tries)) {
-    ok <- tryCatch({ ggsave(filename, plot, ...); TRUE },
-                   error = function(e) {
-                     if (attempt == max_tries) stop(e)
-                     message("  ", basename(filename), " locked (attempt ", attempt,
-                             "/", max_tries, "), retrying in ", wait_s, "s")
-                     Sys.sleep(wait_s)
-                     FALSE
-                   })
-    if (ok) break
-  }
-}
+# min_displacement_km, solar_night(), save_plot_retry()
+source("R/shared.R")
 
 ## ---- Config ------------------------------------------------------------
-# Absolute Dropbox root (relative "../../../Dropbox" traversal is fragile —
-# it resolves under different roots depending on how/where R is launched).
+# Relative to the repo root: run with the working directory there
 dropbox_moths <- "../../../Dropbox/MPI/Moths"
 alan_dir  <- file.path(dropbox_moths, "Data/ALAN")
 out_dir   <- file.path(dropbox_moths, "Plots/ALAN/")
@@ -48,7 +33,6 @@ cache_dir <- "cache"
 if (!dir.exists(out_dir))   dir.create(out_dir,   recursive = TRUE)
 if (!dir.exists(cache_dir)) dir.create(cache_dir, recursive = TRUE)
 
-min_displacement_km <- 50   # migration-night threshold, same rule as moth_move2.R
 step_m              <- 250  # interpolation spacing along track (~1 VIIRS pixel)
 n_random             <- 25   # random-bearing replicate paths per migration night
 dark_threshold       <- 0.5  # nW/cm2/sr "lit" cutoff (Falchi-style; adjust as needed)
@@ -62,7 +46,9 @@ issf_crs       <- "EPSG:3035" # ETRS89-LAEA Europe: planar CRS for step lengths/
 
 ## ---- 0. Load movement data ----------------------------------------------
 load(file.path(dropbox_moths, "Data/movebank/moths24_25_move2_20260710.robj"))
-ml_df <- ml |> sf::st_drop_geometry() |> tibble::as_tibble()
+ml_df <- ml |> sf::st_drop_geometry() |> tibble::as_tibble() |>
+  dplyr::filter(!is.na(lon), !is.na(lat)) |>
+  mutate(night = solar_night(timestamp, lon))
 
 ## ---- 1. ALAN raster catalogue (monthly VIIRS composites) ----------------
 alan_files <- list.files(alan_dir, pattern = "^VIIRS_avg_rad_Europe_.*\\.tif$",
@@ -82,33 +68,51 @@ nearest_alan_idx <- function(dates) {
         integer(1))
 }
 
+# Land mask: random rotations can swing a coastal path out to sea, where
+# VIIRS reads ~0 and would count as "dark but available". Points off land are
+# NA for real, random and simulated paths alike, so only land is compared.
+land_vect <- terra::vect(ne_countries(scale = "medium", returnclass = "sf")["geometry"])
+
 # Batched extraction: group points by nearest ALAN file, one terra::extract()
 # call per file rather than per point.
 extract_alan <- function(lon, lat, timestamp) {
   idx <- nearest_alan_idx(as.Date(timestamp))
   out <- rep(NA_real_, length(lon))
+  pts_all <- terra::vect(data.frame(x = lon, y = lat), geom = c("x", "y"), crs = "EPSG:4326")
+  on_land <- terra::is.related(pts_all, land_vect, "intersects")
   for (i in sort(unique(idx))) {
     sel <- which(idx == i)
     r   <- alan_rasters[[alan_catalog$file[i]]]
-    pts <- terra::vect(data.frame(x = lon[sel], y = lat[sel]),
-                       geom = c("x", "y"), crs = "EPSG:4326")
-    out[sel] <- terra::extract(r, pts, ID = FALSE)[[1]]
+    out[sel] <- terra::extract(r, pts_all[sel], ID = FALSE)[[1]]
   }
+  out[!on_land] <- NA_real_
   out
 }
 
 ## ---- 2. Identify migration-night segments (same rule as moth_move2.R) ---
+# Nightly distance = Haversine from the last fix of the previous night (when
+# consecutive) to the last fix of this night, else first -> last fix of this
+# night. The reference point (ref_*) starts the night's flight path below.
 migration_nights <- ml_df |>
-  mutate(night = as.Date(timestamp - hours(12))) |>
+  arrange(individual_local_identifier, timestamp) |>
   group_by(individual_local_identifier, night) |>
   summarise(
-    n_fixes         = n(),
-    disp_start_km   = displacement[which.min(timestamp)],
-    disp_end_km     = displacement[which.max(timestamp)],
-    nightly_disp_km = disp_end_km - disp_start_km,
-    .groups = "drop"
+    n_fixes   = n(),
+    lon_start = first(lon), lat_start = first(lat), t_start = first(timestamp),
+    lon_end   = last(lon),  lat_end   = last(lat),  t_end   = last(timestamp),
+    .groups = "drop_last"
   ) |>
-  dplyr::filter(nightly_disp_km >= min_displacement_km, n_fixes >= 2) |>
+  arrange(night, .by_group = TRUE) |>
+  mutate(
+    is_consec       = !is.na(lag(night)) & as.integer(night - lag(night)) == 1L,
+    ref_lon         = if_else(is_consec, lag(lon_end), lon_start),
+    ref_lat         = if_else(is_consec, lag(lat_end), lat_start),
+    ref_time        = if_else(is_consec, lag(t_end),   t_start),
+    nightly_disp_km = distHaversine(cbind(ref_lon, ref_lat), cbind(lon_end, lat_end)) / 1000
+  ) |>
+  ungroup() |>
+  # a path needs two points: the previous night's end counts as one
+  dplyr::filter(nightly_disp_km >= min_displacement_km, is_consec | n_fixes >= 2) |>
   mutate(segment_id = row_number())
 
 message(nrow(migration_nights), " migration-night segment(s) across ",
@@ -181,7 +185,10 @@ for (i in seq_len(nrow(migration_nights))) {
   seg <- migration_nights[i, ]
   fixes <- ml_df |>
     dplyr::filter(individual_local_identifier == seg$individual_local_identifier,
-           as.Date(timestamp - hours(12)) == seg$night) |>
+                  night == seg$night) |>
+    select(lon, lat, timestamp) |>
+    bind_rows(tibble(lon = seg$ref_lon, lat = seg$ref_lat, timestamp = seg$ref_time)) |>
+    distinct(timestamp, .keep_all = TRUE) |>   # ref point is the first fix on non-consecutive nights
     arrange(timestamp)
 
   path_km_real <- sum(geosphere::distGeo(
@@ -485,7 +492,6 @@ message("Saved: ", file.path(out_dir, "alan_map_per_night.pdf"))
 # study extent. Simulated-path coordinates are reprojected back to lon/lat
 # before reusing the existing lon/lat extract_alan()/interpolate_path().
 issf_fixes <- ml_df |>
-  mutate(night = as.Date(timestamp - hours(12))) |>
   inner_join(migration_nights |> dplyr::select(individual_local_identifier, night, segment_id),
              by = c("individual_local_identifier", "night")) |>
   arrange(individual_local_identifier, night, timestamp) |>
@@ -603,7 +609,15 @@ build_kernel <- function(burst_id, model) {
   # from the real departure point with a real initial heading — the same
   # anchoring the random-bearing rotation model uses (section 5).
   start_pt <- amt::make_start(seg_steps[1, ], dt = seg_steps$dt_[1])
-  amt::redistribution_kernel(model, start = start_pt, map = alan_rasters_log_proj[[map_file]])
+  amt::redistribution_kernel(model, start = start_pt, map = alan_rasters_log_proj[[map_file]],
+                             fun = kernel_covariates)
+}
+
+# amt's default fun extracts where = "both" (log1p_alan_start/_end) and omits
+# log_sl_/cos_ta_, so the issf_formula terms are missing; rebuild them here.
+kernel_covariates <- function(xy, map) {
+  amt::extract_covariates(xy, map, where = "end") |>
+    mutate(log_sl_ = log(sl_), cos_ta_ = cos(ta_))
 }
 
 ## ---- 14. Simulate paths + extract ALAN ------------------------------------
@@ -624,6 +638,8 @@ simulate_variant <- function(model, label) {
     reps <- lapply(seq_len(n_sim_issf), function(rep_i) {
       sim <- tryCatch(amt::simulate_path(krn, n_steps = n_steps_i),
                        error = function(e) NULL)
+      # amt pads the path with NA once it steps off the raster; keep the part inside.
+      if (!is.null(sim)) sim <- sim[!is.na(sim$x_) & !is.na(sim$y_), ]
       if (is.null(sim) || nrow(sim) < 2) return(NULL)
 
       sim_ll <- sf::st_as_sf(sim, coords = c("x_", "y_"), crs = issf_crs) |>

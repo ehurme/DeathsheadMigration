@@ -36,7 +36,7 @@ When you update a pipeline, check which snapshot it reads before you assume whic
 ## Main pipelines
 
 - **`R/moth_move2.R`** (primary, ~1050 lines, sections `# ── N. ... ──`):
-  1. Import (section 0 **calls the Movebank API and overwrites the `.robj`**, so don't rerun it casually).
+  1. Import (section 0 calls the Movebank API only when the dated `.robj` snapshot is missing. For a new download, change the date in `snapshot_file`).
   2. Bearings and ground speed.
   3. GMM (`mclust`) classification of non-movers, partial movers and migrants on net displacement.
   4. VeDBA flight/rest segmentation.
@@ -69,23 +69,21 @@ When you update a pipeline, check which snapshot it reads before you assume whic
 - **`R/m2_extract_*.R` → `R/m2_ridgeplots.R`**: per-fix, sunset, and average-night ERA5 extraction saved to Dropbox `Data/rdata/`, then ridge plots.
 - The remaining scripts are visualisation (`animate_*`, `movevis_animation.R`, `moth_tracks_satellite_map.R`), data prep (`prep_wildcloud_movebank.R`, `export_shape_moth_full.R`) and exploration.
 
-**Keep this in sync:** the 50 km migration-night threshold is defined separately in `moth_move2.R` and `moth_ALAN_migration.R` (`min_displacement_km`). If you change one, change the other.
+**Shared settings:** [R/shared.R](R/shared.R) holds `min_displacement_km` (50 km), `SSW_MIN`/`SSW_MAX`, the flight speeds (`vmp_use` etc.), `solar_night()`, `safe_min`/`safe_max` and `save_plot_retry()`. The main pipelines, `moth_tracks_satellite_map.R` and the 2026 scripts source it. Change these values there, never in a script. Every script that flags migration nights uses the `moth_move2.R` section 5 rule: Haversine distance from the end of the previous consecutive solar night (else the first fix of the night) to the end of this night.
 
 ## Legacy and broken scripts (don't use as templates)
 
-- `moths_env.R` sources `./src/*.R`, which doesn't exist here. It came from another project.
-- `moth_evelation_along.R` depends on globals (`moths`, `tags`, `a`) and won't run standalone.
-- `animate_moth_raster*.R` and `moths_env.R` use older paths (`Dropbox/MPI/Wingbeat/Moths/...`, ERA5 from `Dropbox/MPI/Noctule/Data/ECMWF/`). `displacement_d_threshold.R` saves into `Dropbox/MPI/Leisleri/`.
-- `ALAN.R` is a 7-line raster plot scratch file.
+- `animate_moth_raster*.R` use older paths (`Dropbox/MPI/Wingbeat/Moths/...`, ERA5 from `Dropbox/MPI/Noctule/Data/ECMWF/`). `displacement_d_threshold.R` saves into `Dropbox/MPI/Leisleri/`.
 
 ## Where AGENTS.md is out of date
 
 - The `moth_full_points.*` and `moth_full_tracks.*` shapefiles and `python/results/` aren't in the repo. Shapefiles and CSVs are gitignored.
-- It doesn't list `ALAN.R`, `animate_neon.R`, `moth_evelation_along.R` or `moths_env.R`.
+- It doesn't list `animate_neon.R`.
 
 ## Conventions
 
 - Newer scripts: base pipe `|>`, `message()` for progress, config variables grouped at the top, `# ── Section ──` headers. Older scripts use `%>%`. Match whichever style the file you're editing uses.
-- `snake_case` names. Load packages with `library()` at the top (`moths_env.R` uses `pacman::p_load`).
-- Write plots to Dropbox `Plots/`. When you save several plots in a row into Dropbox, use `save_plot_retry()` (defined in `moth_ALAN_migration.R`) to get past transient Dropbox file locks.
+- `snake_case` names. Load packages with `library()` at the top.
+- Write plots to Dropbox `Plots/`. When you save several plots in a row into Dropbox, use `save_plot_retry()` (from `R/shared.R`) to get past transient Dropbox file locks.
+- Paths: Dropbox paths are relative to the repo root (`../../../Dropbox/...`). Nextcloud paths use `file.path(Sys.getenv("USERPROFILE"), "Nextcloud/...")`. Never hard-code `C:/Users/<name>`: the scripts run under two user profiles.
 - Gitignored: `.rds`, `.RData`, `.csv`, `.png`, `.pdf`, and shapefile components. Don't commit data outputs or anything with credentials.

@@ -21,6 +21,7 @@ library(suncalc)
 library(cowplot)
 
 source("../../../Desktop/movebank_login.R")  # defines movevis_maptiler_token
+source("R/shared.R")                         # min_displacement_km, solar_night()
 
 # ── 1. Load Movebank-imported tracks ──────────────────────────────────────
 load("../../../Dropbox/MPI/Moths/Data/movebank/moths24_25_move2_20260710.robj") # moths, m, ml, md
@@ -82,25 +83,29 @@ year_legend <- indiv_colors |>
   )
 
 # ── 2b. Flight-night altitude vs. hours since sunset ───────────────────────
-# "Flight nights" = individual/night combinations with substantial net
-# displacement (same 50 km convention used to flag migration nights in
-# moth_ALAN_migration.R), rather than a single arbitrary per-fix threshold.
-min_displacement_km <- 50
+# "Flight nights" = candidate migration nights, same rule as moth_move2.R
+# section 5: >= min_displacement_km from the end of the previous consecutive
+# night (else the first fix of this night) to the end of this night.
+tracks <- tracks |> mutate(night = solar_night(timestamp, lon))
 
 flight_nights <- tracks |>
-  mutate(night = as.Date(timestamp - hours(12))) |>
   group_by(individual_local_identifier, night) |>
   summarise(
-    n_fixes         = n(),
-    disp_start_km   = displacement[which.min(timestamp)],
-    disp_end_km     = displacement[which.max(timestamp)],
-    nightly_disp_km = disp_end_km - disp_start_km,
-    .groups = "drop"
+    lon_start = first(lon), lat_start = first(lat),
+    lon_end   = last(lon),  lat_end   = last(lat),
+    .groups = "drop_last"
   ) |>
-  filter(nightly_disp_km >= min_displacement_km, n_fixes >= 2)
+  arrange(night, .by_group = TRUE) |>
+  mutate(
+    is_consec       = !is.na(lag(night)) & as.integer(night - lag(night)) == 1L,
+    ref_lon         = if_else(is_consec, lag(lon_end), lon_start),
+    ref_lat         = if_else(is_consec, lag(lat_end), lat_start),
+    nightly_disp_km = geosphere::distHaversine(cbind(ref_lon, ref_lat), cbind(lon_end, lat_end)) / 1000
+  ) |>
+  ungroup() |>
+  filter(nightly_disp_km >= min_displacement_km)
 
 flight_pts <- tracks |>
-  mutate(night = as.Date(timestamp - hours(12))) |>
   semi_join(flight_nights, by = c("individual_local_identifier", "night")) |>
   filter(!is.na(altitude_m))
 

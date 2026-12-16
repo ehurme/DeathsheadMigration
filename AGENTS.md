@@ -159,7 +159,7 @@ source("../SigfoxTagPrep/R/plot_variable_env_ridges.R")
 - Shapefiles are written to the repository root by `R/export_shape_moth_full.R`.
 
 ### Plotting helpers
-- `save_plot_retry()` in `R/moth_ALAN_migration.R` retries `ggsave()` a few times because Dropbox file locking can cause intermittent "cannot open file" errors.
+- `save_plot_retry()` in `R/shared.R` retries `ggsave()` a few times because Dropbox file locking can cause intermittent "cannot open file" errors.
 
 ## 7. Key analysis workflows
 
