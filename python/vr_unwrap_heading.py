@@ -80,6 +80,7 @@ from vr_unwrap_common import (  # noqa: E402
     circ_mean_rad,
     compare_loio_dict,
     compare_trial_loo,
+    compute_circular_residual_autocorrelation,
     compute_loio_vonmises,
     compute_trial_loo,
     dataframe_hash,
@@ -146,6 +147,8 @@ def prepare_vr_cue_data(
     d["cfg_base"] = d["config_file"].astype(str).map(lambda s: Path(s).name)
     m = d["cfg_base"].str.extract(CUE_REGEX)
     keep = m[0].notna() & (d["source_folder"].astype(str) != PILOT_DIR)
+    if "planned_s" in d.columns:
+        keep = keep & (pd.to_numeric(d["planned_s"], errors="coerce") == 60)
     d = d.loc[keep].copy()
     m = m.loc[keep]
 
@@ -181,6 +184,11 @@ def prepare_vr_cue_data(
     d["y_axial"] = wrap_pi(2.0 * d["y_world"].to_numpy(dtype=float))
     d["start_rad"] = deg2rad_wrap(d["start_heading_deg"].to_numpy(dtype=float))
     d["y_ret"] = wrap_pi(d["y_world"].to_numpy(dtype=float) - d["start_rad"].to_numpy(dtype=float))
+    if "early_bearing" in d.columns and "late_bearing" in d.columns:
+        early_r = deg2rad_wrap(pd.to_numeric(d["early_bearing"], errors="coerce").to_numpy(dtype=float))
+        late_r = deg2rad_wrap(pd.to_numeric(d["late_bearing"], errors="coerce").to_numpy(dtype=float))
+        d["y_turn"] = wrap_pi(late_r - early_r)
+        d["y_turn_axial"] = wrap_pi(2.0 * d["y_turn"].to_numpy(dtype=float))
 
     d["pass_qc"] = (
         d["prop_flying"].notna()
@@ -197,6 +205,9 @@ def prepare_vr_cue_data(
 
     if apply_qc:
         d = d.loc[d["pass_qc"]].copy()
+    elif "late_ok" in d.columns:
+        # Reconciled bilateral-screen dataset: require valid second-half flight eligibility
+        d = d.loc[d["late_ok"].astype(bool)].copy()
     if drop_na_angles:
         d = d.loc[np.isfinite(d["y_world"]) & np.isfinite(d["start_rad"])].copy()
 
@@ -735,12 +746,12 @@ def build_cue_model(
     if spec in ("B_full", "B_full_ri_c22"):
         y_col = "y_ret"
         form = bmb.Formula(
-            "y_ret ~ 1 + L_c * S_c * M_c + vr_c + (1 | animal_id)",
+            "y_ret ~ 1 + L_c + S_c + M_c + vr_c + (1 | animal_id)",
             "kappa ~ 1 + landscape * stars * milkyway + trial_order_z + vr_c + (1 | animal_id) + (1 | session_id)",
         )
-        mu_p = {"Intercept": CircularUniformPrior(), "1|animal_id": mu_re_B, **{t: mu_shift for t in full_mu_terms}}
+        mu_p = {"Intercept": CircularUniformPrior(), "1|animal_id": mu_re_B, **{t: mu_shift for t in main_mu_terms}}
         kap_p = dict(full_kap_priors)
-        circ_vars = ("Intercept", *full_mu_terms, "1|animal_id")
+        circ_vars = ("Intercept", *main_mu_terms, "1|animal_id")
 
     elif spec in ("B_main", "B_main_ri_c22"):
         y_col = "y_ret"
@@ -756,18 +767,18 @@ def build_cue_model(
         y_col = "y_ret"
         slope_cols = ("landscape", "stars", "milkyway")
         form = bmb.Formula(
-            "y_ret ~ 1 + L_c * S_c * M_c + vr_c + (1 | animal_id)",
+            "y_ret ~ 1 + L_c + S_c + M_c + vr_c + (1 | animal_id)",
             "kappa ~ 1 + landscape * stars * milkyway + trial_order_z + vr_c + "
             "(1 + landscape + stars + milkyway | animal_id) + (1 | session_id)",
         )
-        mu_p = {"Intercept": CircularUniformPrior(), "1|animal_id": mu_re_B, **{t: mu_shift for t in full_mu_terms}}
+        mu_p = {"Intercept": CircularUniformPrior(), "1|animal_id": mu_re_B, **{t: mu_shift for t in main_mu_terms}}
         kap_p = {
             **full_kap_priors,
             "landscape|animal_id": k_re_slp,
             "stars|animal_id": k_re_slp,
             "milkyway|animal_id": k_re_slp,
         }
-        circ_vars = ("Intercept", *full_mu_terms, "1|animal_id")
+        circ_vars = ("Intercept", *main_mu_terms, "1|animal_id")
 
     elif spec == "B_main_rs_c22":
         y_col = "y_ret"
@@ -896,6 +907,37 @@ def build_cue_model(
         kap_p = dict(base_kap_priors)
         circ_vars = ("Intercept", "1|animal_id")
 
+    # ── Within-Trial Course-Holding (late - early) Models (2x2x2 + 180-deg Axial) ─
+    elif spec == "D_turn":
+        y_col = "y_turn"
+        form = bmb.Formula(
+            "y_turn ~ 1 + L_c + S_c + M_c + vr_c + (1 | animal_id)",
+            "kappa ~ 1 + landscape * stars * milkyway + trial_order_z + vr_c + (1 | animal_id) + (1 | session_id)",
+        )
+        mu_p = {"Intercept": CircularUniformPrior(), "1|animal_id": mu_re_B, **{t: mu_shift for t in main_mu_terms}}
+        kap_p = dict(full_kap_priors)
+        circ_vars = ("Intercept", *main_mu_terms, "1|animal_id")
+
+    elif spec == "D_turn_axial":
+        y_col = "y_turn_axial"
+        form = bmb.Formula(
+            "y_turn_axial ~ 1 + (1 | animal_id)",
+            "kappa ~ 1 + landscape * stars * milkyway + trial_order_z + vr_c + (1 | animal_id) + (1 | session_id)",
+        )
+        mu_p = {"Intercept": CircularUniformPrior(), "1|animal_id": mu_re_B}
+        kap_p = dict(full_kap_priors)
+        circ_vars = ("Intercept", "1|animal_id")
+
+    elif spec == "D_turn_base":
+        y_col = "y_turn"
+        form = bmb.Formula(
+            "y_turn ~ 1 + vr_c + (1 | animal_id)",
+            "kappa ~ 1 + trial_order_z + vr_c + (1 | animal_id) + (1 | session_id)",
+        )
+        mu_p = {"Intercept": CircularUniformPrior(), "vr_c": mu_shift, "1|animal_id": mu_re_B}
+        kap_p = dict(base_kap_priors)
+        circ_vars = ("Intercept", "vr_c", "1|animal_id")
+
     else:
         raise ValueError(f"Unknown cue model spec: {spec}")
 
@@ -944,10 +986,13 @@ def run_ppc(
             continue
         obs_mu = circ_mean_rad(y_obs[ii])
         obs_R = resultant(y_obs[ii])
+        obs_R2 = resultant(2.0 * y_obs[ii])
         rep_mu = np.arctan2(np.mean(np.sin(yrep[:, ii]), axis=1), np.mean(np.cos(yrep[:, ii]), axis=1))
         rep_R = np.hypot(np.mean(np.cos(yrep[:, ii]), axis=1), np.mean(np.sin(yrep[:, ii]), axis=1))
+        rep_R2 = np.hypot(np.mean(np.cos(2.0 * yrep[:, ii]), axis=1), np.mean(np.sin(2.0 * yrep[:, ii]), axis=1))
         iv_mu = interval_row(rep_mu, angular=True, prob=0.90)
         iv_R = interval_row(rep_R, angular=False, prob=0.90)
+        iv_R2 = interval_row(rep_R2, angular=False, prob=0.90)
         obs_mu_u = iv_mu["mean"] + float(wrap_pi(obs_mu - iv_mu["mean"]))
         cond_rows.append(
             {
@@ -957,6 +1002,8 @@ def run_ppc(
                 "in_mu_90": (iv_mu["low"] <= obs_mu_u <= iv_mu["high"]),
                 "obs_R": obs_R, "rep_R_mean": iv_R["mean"], "rep_R_lo": iv_R["low"], "rep_R_hi": iv_R["high"],
                 "in_R_90": (iv_R["low"] <= obs_R <= iv_R["high"]),
+                "obs_R2": obs_R2, "rep_R2_mean": iv_R2["mean"], "rep_R2_lo": iv_R2["low"], "rep_R2_hi": iv_R2["high"],
+                "in_R2_90": (iv_R2["low"] <= obs_R2 <= iv_R2["high"]),
             }
         )
     cond_ppc = pd.DataFrame(cond_rows)
@@ -1048,8 +1095,10 @@ def run_ppc(
         fontweight="bold", fontsize=10.5, y=0.99,
     )
     save_fig(fig, PLOT_DIR, file_stem)
+    cond_ppc.to_csv(TABLE_DIR / f"ppc_{file_stem}_condition.csv", index=False)
     print(
         f"PPC [{model_label}] 90% HDI coverage -> Cond R: {int(cond_ppc['in_R_90'].sum())}/{len(cond_ppc)}, "
+        f"Cond R2 (axial): {int(cond_ppc['in_R2_90'].sum())}/{len(cond_ppc)}, "
         f"Cond mu: {int(cond_ppc['in_mu_90'].sum())}/{len(cond_ppc)} | Anim R: {int(anim_ppc['in_R_90'].sum())}/{len(anim_ppc)}, "
         f"Anim mu: {int(anim_ppc['in_mu_90'].sum())}/{len(anim_ppc)}"
     )
@@ -1502,16 +1551,210 @@ def _fit_one_cue_worker(
     cores_per_model: int,
     force_refit: bool,
     sampler: str = "nutpie",
+    cache_prefix: str = "py_vr_unwrap",
 ) -> dict[str, Any]:
     """Top-level picklable worker to build, fit/load, and gate-check one cue model."""
     m, circ_v, ycol, slopes = build_cue_model(nm, df)
     idata = fit_or_load_bambi(
-        nm, m, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=d_hash,
+        nm, m, cache_dir=CACHE_DIR, prefix=cache_prefix, data_hash=d_hash,
         seed=SEED + soff, draws=draws, tune=tune, chains=chains, cores=cores_per_model,
         target_accept=ta, sampler=sampler, force_refit=force_refit,
     )
     dg = check_gates(idata, nm, circ_var_names=circ_v, family="vonmises")
     return {"name": nm, "y_col": ycol, "slopes": slopes, "diag": dg}
+
+
+def run_order_and_seed_audit(
+    df_qc: pd.DataFrame,
+    res_D_turn: dict[str, Any] | None,
+    res_D_turn_ax: dict[str, Any] | None,
+    ac_tbl: pd.DataFrame | None,
+) -> pd.DataFrame | None:
+    """Paired block-level order-regime & seed-mode confound check + Fig 14."""
+    if "order_regime" not in df_qc.columns or "y_turn" not in df_qc.columns or "loop" not in df_qc.columns:
+        return None
+    d = df_qc.copy()
+    if "both_ok" in d.columns:
+        d = d.loc[d["both_ok"].astype(bool)].copy()
+    d = d.loc[np.isfinite(d["y_turn"])].copy()
+    if len(d) < 20:
+        return None
+
+    d["held"] = np.cos(d["y_turn"].to_numpy(float))
+    d["axial_held"] = np.cos(2.0 * d["y_turn"].to_numpy(float))
+    d["within45"] = (np.abs(d["y_turn"].to_numpy(float)) <= np.pi / 4.0).astype(float)
+    d["reverse45"] = (np.abs(d["y_turn"].to_numpy(float)) >= 0.75 * np.pi).astype(float)
+    d["start_held"] = np.cos(d["y_ret"].to_numpy(float))
+    if "late_R" not in d.columns:
+        d["late_R"] = d["R_rot_b5"]
+
+    metrics = ["held", "axial_held", "within45", "reverse45", "start_held", "late_R"]
+    bg_pairs = [("None", "M", "Dark"), ("S", "SM", "Stars"), ("L", "LM", "Terrain"), ("LS", "LSM", "Both")]
+    rng = np.random.default_rng(SEED + 900)
+    rows = []
+    keys = ["animal_id", "session_id", "loop", "seed_mode", "order_regime"]
+
+    for ref, comp, bg_lbl in bg_pairs:
+        sub = d[d["condition"].astype(str).isin([ref, comp])].copy()
+        if len(sub) < 10:
+            continue
+        g = sub.groupby(keys + ["condition"], observed=True)
+        cnt = g.size().unstack().reindex(columns=[ref, comp]).fillna(0)
+        good = cnt[(cnt >= 2).all(axis=1)]
+        if len(good) == 0:
+            continue
+        means = g[metrics].mean().unstack().loc[good.index]
+        diff = (means.xs(comp, level=1, axis=1) - means.xs(ref, level=1, axis=1)).reset_index()
+
+        subsets: dict[str, pd.DataFrame] = {"all": diff}
+        if bg_lbl == "Dark":
+            for reg, rg in diff.groupby("order_regime", observed=True):
+                if len(rg) >= 3:
+                    subsets[f"order:{reg}"] = rg
+            for sm, sg in diff.groupby("seed_mode", observed=True):
+                if len(sg) >= 3:
+                    subsets[f"seed:{sm}"] = sg
+
+        for sname, sdf in subsets.items():
+            an = sdf.groupby("animal_id", observed=True)[metrics].mean()
+            n_m = len(an)
+            if n_m < 2:
+                continue
+            picks = rng.integers(0, n_m, (10000, n_m))
+            for met in metrics:
+                vals = an[met].to_numpy(float)
+                boot = vals[picks].mean(axis=1)
+                lo, hi = np.quantile(boot, [0.05, 0.95])
+                rows.append(
+                    {
+                        "background": bg_lbl,
+                        "contrast": f"{comp} - {ref}",
+                        "subset": sname,
+                        "metric": met,
+                        "n_moths": int(n_m),
+                        "n_blocks": int(len(sdf)),
+                        "mean": float(vals.mean()),
+                        "lo90": float(lo),
+                        "hi90": float(hi),
+                        "n_pos": int((vals > 0).sum()),
+                        "loo_min": float((vals.sum() - vals.max()) / (n_m - 1)),
+                        "loo_max": float((vals.sum() - vals.min()) / (n_m - 1)),
+                    }
+                )
+    if not rows:
+        return None
+    audit_tbl = pd.DataFrame(rows)
+    audit_tbl.to_csv(TABLE_DIR / "09_order_seed_sensitivity.csv", index=False)
+
+    # Fig 14: 4-panel summary of D_turn (2x2x2), backgrounds, order-regime audit, and lag autocorrelation
+    fig, axes = plt.subplots(2, 2, figsize=(11.2, 8.0))
+
+    # Panel A: 2x2x2 D_turn posterior R (within-trial course holding)
+    ax = axes[0, 0]
+    if res_D_turn is not None:
+        cD = res_D_turn["cond"].copy()
+        x_s = np.array([0, 1])
+        for L_val, l_lbl, ls in [(0, "L=0 (No terrain)", "-"), (1, "L=1 (Terrain)", "--")]:
+            for M_val, col, m_lbl, dx in [(0, BLUE, "MW OFF", -0.06), (1, AMBER, "MW ON", +0.06)]:
+                sub = cD[(cD["landscape"] == L_val) & (cD["milkyway"] == M_val)].sort_values("stars")
+                ax.errorbar(
+                    x_s + dx + (0.22 if L_val == 1 else -0.22),
+                    sub["mrl_mean"],
+                    yerr=[sub["mrl_mean"] - sub["mrl_lo90"], sub["mrl_hi90"] - sub["mrl_mean"]],
+                    fmt=f"o{ls}", color=col, capsize=3, lw=1.4, ms=5,
+                    label=f"{l_lbl}, {m_lbl}",
+                )
+        ax.set_xticks([-0.22, 0.22, 0.78, 1.22])
+        ax.set_xticklabels(["S0 L0", "S0 L1", "S1 L0", "S1 L1"], fontsize=8)
+        ax.set_ylim(0.0, None)
+        ax.set_ylabel("Predicted consistency R (90% HDI)")
+        ax.legend(fontsize=7.2, loc="upper left")
+    ax.set_title("A. Within-trial holding (D_turn: 2x2x2 late − early)", fontweight="bold", loc="left")
+
+    # Panel B: MW present minus absent across 4 backgrounds (held vs axial_held vs start_held)
+    ax = axes[0, 1]
+    ax.axvline(0.0, color=RULE, ls="--", lw=0.8)
+    bgs = ["Dark", "Stars", "Terrain", "Both"]
+    yb = np.arange(len(bgs))[::-1]
+    for bi, bg in enumerate(bgs):
+        for met, col, dy, lbl in [
+            ("held", BLUE, +0.16, "Early→late (held)"),
+            ("axial_held", AMBER, 0.0, "180° axial (2θ)"),
+            ("start_held", GREY, -0.16, "Reset→settled (y_ret)"),
+        ]:
+            m_row = audit_tbl[(audit_tbl["background"] == bg) & (audit_tbl["subset"] == "all") & (audit_tbl["metric"] == met)]
+            if len(m_row):
+                r = m_row.iloc[0]
+                ax.errorbar(
+                    r["mean"], yb[bi] + dy,
+                    xerr=[[r["mean"] - r["lo90"]], [r["hi90"] - r["mean"]]],
+                    fmt="o", color=col, capsize=2.5, lw=1.3, ms=4.5, label=lbl if bi == 0 else None,
+                )
+    ax.set_yticks(yb)
+    ax.set_yticklabels(bgs)
+    ax.set_xlabel("Equal-moth paired Δcos (90% bootstrap CI)")
+    ax.set_title("B. Milky Way effect across four cue backgrounds", fontweight="bold", loc="left")
+    ax.legend(fontsize=7.5, loc="lower right")
+
+    # Panel C: Cue-order & seed-mode confound check for MW-only vs Dark
+    ax = axes[1, 0]
+    ax.axvline(0.0, color=RULE, ls="--", lw=0.8)
+    ord_keys = [
+        ("all", "All blocks"),
+        ("order:early_blocks", "Original order (unshuffled)"),
+        ("order:reordered_blocks", "Reordered (unshuffled)"),
+        ("order:shuffled_blocks", "Shuffled blocks (Dec 14–17)"),
+        ("seed:Fixed", "Fixed start seed"),
+        ("seed:Random", "Random start seed"),
+    ]
+    pres = [(k, lbl) for k, lbl in ord_keys if k in set(audit_tbl[audit_tbl["background"] == "Dark"]["subset"])]
+    yo = np.arange(len(pres))[::-1]
+    for oi, (sk, slbl) in enumerate(pres):
+        r = audit_tbl[(audit_tbl["background"] == "Dark") & (audit_tbl["subset"] == sk) & (audit_tbl["metric"] == "held")].iloc[0]
+        col = AMBER if "shuffled" in sk else BLUE
+        ax.errorbar(
+            r["mean"], yo[oi],
+            xerr=[[r["mean"] - r["lo90"]], [r["hi90"] - r["mean"]]],
+            fmt="o", color=col, capsize=3, lw=1.4, ms=5,
+        )
+        ax.text(r["hi90"] + 0.01, yo[oi], f"n={int(r['n_moths'])}m / {int(r['n_blocks'])}b", va="center", fontsize=7.5, color=MUTED)
+    ax.set_yticks(yo)
+    ax.set_yticklabels([lbl for _, lbl in pres], fontsize=8)
+    ax.margins(x=0.28)
+    ax.set_xlabel("MW only minus Dark: Δcos(late − early)")
+    ax.set_title("C. Cue-order & seed-mode confound audit", fontweight="bold", loc="left")
+
+    # Panel D: Residual circular autocorrelation (lags 1, 2, 3)
+    ax = axes[1, 1]
+    ax.axhline(0.0, color=RULE, ls="--", lw=0.8)
+    if ac_tbl is not None and len(ac_tbl) > 0:
+        m_list = list(ac_tbl["model"].unique())
+        lags_u = sorted(ac_tbl["lag"].unique())
+        offsets = np.linspace(-0.22, 0.22, max(len(m_list), 1))
+        m_cols = [BLUE, AMBER, "#1b9e77", "#7570b3", "#e7298a", GREY]
+        # Shaded typical null band from first model
+        first_ac = ac_tbl[ac_tbl["model"] == m_list[0]].sort_values("lag")
+        ax.fill_between(first_ac["lag"], first_ac["null_lo90"], first_ac["null_hi90"], color=GREY, alpha=0.22, label="90% shuffled null")
+        for mi, mnm in enumerate(m_list):
+            sub = ac_tbl[ac_tbl["model"] == mnm].sort_values("lag")
+            ax.errorbar(
+                sub["lag"] + offsets[mi], sub["mean"],
+                yerr=[sub["mean"] - sub["lo90"], sub["hi90"] - sub["mean"]],
+                fmt="o", color=m_cols[mi % len(m_cols)], capsize=2.5, lw=1.2, ms=4.5, label=mnm,
+            )
+        ax.set_xticks(lags_u)
+        ax.set_xticklabels([f"Lag {int(l)}" for l in lags_u])
+        ax.set_ylabel("Circular residual autocorrelation")
+        ax.legend(fontsize=7.2, ncol=2, loc="upper right")
+    ax.set_title("D. Within-session residual autocorrelation (lags 1–3)", fontweight="bold", loc="left")
+
+    fig.suptitle(
+        "Within-trial course-holding (2x2x2), cue-order confound audit & residual lag diagnostics",
+        fontweight="bold", fontsize=11, y=0.99,
+    )
+    fig.tight_layout()
+    save_fig(fig, PLOT_DIR, "14_within_trial_turn_and_order_audit")
+    return audit_tbl
 
 
 # ── 7. Main Execution Pipeline ────────────────────────────────────────────────
@@ -1528,8 +1771,18 @@ def run_pipeline(
     sampler: str = "nutpie",
     loio_backend: str = "auto",
     loio_float32: bool = False,
+    input_csv: str | Path | None = None,
+    out_tag: str | None = None,
     selection_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    global INPUT_CSV, PLOT_DIR, TABLE_DIR
+    if input_csv is not None:
+        INPUT_CSV = Path(input_csv)
+    cache_prefix = f"py_vr_unwrap_{out_tag}" if out_tag else "py_vr_unwrap"
+    if out_tag:
+        PLOT_DIR = CACHE_DIR / "vr_plots" / f"unwrap_py_{out_tag}"
+        TABLE_DIR = PLOT_DIR / "tables"
+
     apply_unwrap_style()
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
     TABLE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1537,7 +1790,7 @@ def run_pipeline(
     env_tbl = record_environment(TABLE_DIR, SEED)
     if not INPUT_CSV.exists():
         raise FileNotFoundError(
-            f"Missing {INPUT_CSV}. Run `Rscript R/vr_extract_trials.R` first."
+            f"Missing {INPUT_CSV}. Run `Rscript R/vr_extract_trials.R` or `python python/vr_import_codex.py` first."
         )
 
     raw_trials = pd.read_csv(INPUT_CSV, low_memory=False)
@@ -1565,9 +1818,9 @@ def run_pipeline(
 
     # Core model suite: (name, target_accept, seed_offset, draws, tune)
     core_specs = [
-        ("B_full",       TARGET_ACCEPT, 0,   3000,  2000),
+        ("B_full",       0.96,          140, 3000,  2500),
         ("B_main",       TARGET_ACCEPT, 11,  3000,  2000),
-        ("B_rslope",     0.94,          40,  DRAWS, TUNE),
+        ("B_rslope",     0.96,          140, DRAWS, 2500),
         ("B_tod",        TARGET_ACCEPT, 12,  3000,  2000),
         ("B_base",       TARGET_ACCEPT, 151, DRAWS, TUNE),
         ("A_simp",       TARGET_ACCEPT, 20,  3000,  2000),
@@ -1594,13 +1847,13 @@ def run_pipeline(
     if n_concurrent > 1:
         core_out = Parallel(n_jobs=n_concurrent, prefer="processes")(
             delayed(_fit_one_cue_worker)(
-                nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit, sampler
+                nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit, sampler, cache_prefix
             )
             for nm, ta, soff, drw, tun in core_specs
         )
     else:
         core_out = [
-            _fit_one_cue_worker(nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit, sampler)
+            _fit_one_cue_worker(nm, df_qc, d_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit, sampler, cache_prefix)
             for nm, ta, soff, drw, tun in core_specs
         ]
 
@@ -1608,10 +1861,65 @@ def run_pipeline(
         nm = item["name"]
         m, _, ycol, slopes = build_cue_model(nm, df_qc)
         models[nm] = m
-        idatas[nm] = az.from_netcdf(CACHE_DIR / f"py_vr_unwrap_{nm}.nc")
+        idatas[nm] = az.from_netcdf(CACHE_DIR / f"{cache_prefix}_{nm}.nc")
         y_cols[nm] = ycol
         slope_map[nm] = slopes
         diag_list[nm] = item["diag"]
+
+    # Within-Trial Course-Holding Suite (D_turn, D_turn_axial, D_turn_base) on both_ok trials
+    turn_models, turn_idatas, turn_loos, turn_loio = {}, {}, {}, {}
+    df_turn = pd.DataFrame()
+    if "y_turn" in df_qc.columns:
+        t_mask = np.isfinite(df_qc["y_turn"])
+        if "both_ok" in df_qc.columns:
+            t_mask = t_mask & df_qc["both_ok"].astype(bool)
+        df_turn = df_qc.loc[t_mask].copy().reset_index(drop=True)
+        df_turn["animal_id"] = pd.Categorical(df_turn["animal_id"].astype(str))
+        df_turn["session_id"] = pd.Categorical(df_turn["session_id"].astype(str))
+    if len(df_turn) >= 30:
+        turn_hash = dataframe_hash(
+            df_turn, ["animal_id", "session_id", "condition", "y_turn", "y_turn_axial", "trial_order_z", "vr_c"]
+        )
+        turn_specs = [
+            ("D_turn", 0.96, 170, DRAWS, 2000),
+            ("D_turn_axial", TARGET_ACCEPT, 71, DRAWS, TUNE),
+            ("D_turn_base", TARGET_ACCEPT, 72, DRAWS, TUNE),
+        ]
+        print(f"Fitting {len(turn_specs)} within-trial holding models on {len(df_turn)} both-half trials...")
+        if n_concurrent > 1:
+            turn_out = Parallel(n_jobs=min(n_concurrent, len(turn_specs)), prefer="processes")(
+                delayed(_fit_one_cue_worker)(
+                    nm, df_turn, turn_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit, sampler, cache_prefix
+                )
+                for nm, ta, soff, drw, tun in turn_specs
+            )
+        else:
+            turn_out = [
+                _fit_one_cue_worker(nm, df_turn, turn_hash, ta, soff, drw, tun, CHAINS, cores_per_model, force_refit, sampler, cache_prefix)
+                for nm, ta, soff, drw, tun in turn_specs
+            ]
+        for item in turn_out:
+            nm = item["name"]
+            tm, _, ty, tslopes = build_cue_model(nm, df_turn)
+            tid = az.from_netcdf(CACHE_DIR / f"{cache_prefix}_{nm}.nc")
+            turn_models[nm] = tm
+            turn_idatas[nm] = tid
+            diag_list[nm] = item["diag"]
+            if diag_list[nm]["summary"]["gate_pass"]:
+                turn_loos[nm] = compute_trial_loo(
+                    tid, tm, ty, nm,
+                    cache_path=CACHE_DIR / f"{cache_prefix}_loo_{nm}_{turn_hash}.pkl",
+                    force=force_refit,
+                )
+                turn_loio[nm] = compute_loio_vonmises(
+                    tid, tm, df_turn, ty, nm,
+                    group_col="animal_id", session_col="session_id",
+                    strat_col="condition", strat_levels=COND_LEVELS,
+                    slope_cols=tslopes, n_nodes=7, method="adaptive",
+                    cache_path=CACHE_DIR / f"{cache_prefix}_loio_{nm}_{turn_hash}.pkl",
+                    force=force_refit, n_jobs=n_jobs,
+                    backend=loio_backend, float32=loio_float32,
+                )
 
     # Sequential 0-deg / 180-deg Bipolar Bearing Maintenance Suite (on trials with a prior valid trial)
     seq_models, seq_idatas, seq_loos, seq_loio = {}, {}, {}, {}
@@ -1630,26 +1938,26 @@ def run_pipeline(
         if n_concurrent > 1:
             seq_out = Parallel(n_jobs=min(n_concurrent, len(seq_specs)), prefer="processes")(
                 delayed(_fit_one_cue_worker)(
-                    nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit, sampler
+                    nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit, sampler, cache_prefix
                 )
                 for nm, ta, soff in seq_specs
             )
         else:
             seq_out = [
-                _fit_one_cue_worker(nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit, sampler)
+                _fit_one_cue_worker(nm, df_seq, seq_hash, ta, soff, DRAWS, TUNE, CHAINS, cores_per_model, force_refit, sampler, cache_prefix)
                 for nm, ta, soff in seq_specs
             ]
         for item in seq_out:
             nm = item["name"]
             sm, _, sy, sslopes = build_cue_model(nm, df_seq)
-            sid = az.from_netcdf(CACHE_DIR / f"py_vr_unwrap_{nm}.nc")
+            sid = az.from_netcdf(CACHE_DIR / f"{cache_prefix}_{nm}.nc")
             seq_models[nm] = sm
             seq_idatas[nm] = sid
             diag_list[nm] = item["diag"]
             if diag_list[nm]["summary"]["gate_pass"]:
                 seq_loos[nm] = compute_trial_loo(
                     sid, sm, sy, nm,
-                    cache_path=CACHE_DIR / f"py_vr_unwrap_loo_{nm}_{seq_hash}.pkl",
+                    cache_path=CACHE_DIR / f"{cache_prefix}_loo_{nm}_{seq_hash}.pkl",
                     force=force_refit,
                 )
                 seq_loio[nm] = compute_loio_vonmises(
@@ -1657,7 +1965,7 @@ def run_pipeline(
                     group_col="animal_id", session_col="session_id",
                     strat_col="condition", strat_levels=COND_LEVELS,
                     slope_cols=sslopes, n_nodes=7, method="adaptive",
-                    cache_path=CACHE_DIR / f"py_vr_unwrap_loio_{nm}_{seq_hash}.pkl",
+                    cache_path=CACHE_DIR / f"{cache_prefix}_loio_{nm}_{seq_hash}.pkl",
                     force=force_refit, n_jobs=n_jobs,
                     backend=loio_backend, float32=loio_float32,
                 )
@@ -1679,12 +1987,14 @@ def run_pipeline(
     loos = {
         nm: compute_trial_loo(
             idatas[nm], models[nm], y_cols[nm], nm,
-            cache_path=CACHE_DIR / f"py_vr_unwrap_loo_{nm}_{d_hash}.pkl",
+            cache_path=CACHE_DIR / f"{cache_prefix}_loo_{nm}_{d_hash}.pkl",
             force=force_refit,
         )
         for nm in loo_names
     }
     loo_cmp = compare_trial_loo(loos, family="vonmises")
+    if turn_loos:
+        loo_cmp = pd.concat([loo_cmp, compare_trial_loo(turn_loos, family="vonmises_within_turn")], ignore_index=True)
     if seq_loos:
         loo_cmp = pd.concat([loo_cmp, compare_trial_loo(seq_loos, family="vonmises_seq_bipolar")], ignore_index=True)
     loo_cmp.to_csv(TABLE_DIR / "03_loo_comparison.csv", index=False)
@@ -1704,11 +2014,13 @@ def run_pipeline(
             group_col="animal_id", session_col="session_id",
             strat_col="condition", strat_levels=COND_LEVELS,
             slope_cols=slopes, n_nodes=n_nodes, method="adaptive",
-            cache_path=CACHE_DIR / f"py_vr_unwrap_loio_{nm}_{d_hash}.pkl",
+            cache_path=CACHE_DIR / f"{cache_prefix}_loio_{nm}_{d_hash}.pkl",
             force=force_refit, n_jobs=n_jobs,
             backend=loio_backend, float32=loio_float32,
         )
     loio_cmp = compare_loio_dict(loio_res, family="vonmises")
+    if turn_loio:
+        loio_cmp = pd.concat([loio_cmp, compare_loio_dict(turn_loio, family="vonmises_within_turn")], ignore_index=True)
     if seq_loio:
         loio_cmp = pd.concat([loio_cmp, compare_loio_dict(seq_loio, family="vonmises_seq_bipolar")], ignore_index=True)
     loio_cmp.to_csv(TABLE_DIR / "03b_loio_comparison.csv", index=False)
@@ -1739,6 +2051,8 @@ def run_pipeline(
         pair_rows.insert(1, pair_diff(loio_res["B_rslope"], loio_res["B_full"], "LOIO: B_rslope - B_full (random slopes vs RI)"))
     if "A_axial" in loio_res and "A_axial_base" in loio_res:
         pair_rows.append(pair_diff(loio_res["A_axial"], loio_res["A_axial_base"], "LOIO: A_axial - A_axial_base (180-deg axial cues vs no-cue)"))
+    if "D_turn" in turn_loio and "D_turn_base" in turn_loio:
+        pair_rows.append(pair_diff(turn_loio["D_turn"], turn_loio["D_turn_base"], "LOIO: D_turn - D_turn_base (within-trial cues vs no-cue)"))
     if "C_seq_axial" in seq_loio and "C_seq_axial_base" in seq_loio:
         pair_rows.append(pair_diff(seq_loio["C_seq_axial"], seq_loio["C_seq_axial_base"], "LOIO: C_seq_axial - C_seq_axial_base (0/180-deg sequential cues vs no-cue)"))
     if "C_seq_order" in seq_loio and "C_seq_axial" in seq_loio:
@@ -1809,11 +2123,31 @@ def run_pipeline(
     )
     strat_tbl.to_csv(TABLE_DIR / "03d_elpd_stratified_by_condition.csv", index=False)
 
+    # Residual circular autocorrelation diagnostics (lags 1, 2, 3)
+    ac_parts = [
+        compute_circular_residual_autocorrelation(idatas["B_full"], models["B_full"], df_qc, "y_ret", "B_full"),
+        compute_circular_residual_autocorrelation(idatas["A_simp"], models["A_simp"], df_qc, "y_world", "A_simp"),
+    ]
+    if "A_axial" in idatas and diag_list["A_axial"]["summary"]["gate_pass"]:
+        ac_parts.append(compute_circular_residual_autocorrelation(idatas["A_axial"], models["A_axial"], df_qc, "y_axial", "A_axial"))
+    if "D_turn" in turn_idatas and diag_list["D_turn"]["summary"]["gate_pass"]:
+        ac_parts.append(compute_circular_residual_autocorrelation(turn_idatas["D_turn"], turn_models["D_turn"], df_turn, "y_turn", "D_turn"))
+    if "D_turn_axial" in turn_idatas and diag_list["D_turn_axial"]["summary"]["gate_pass"]:
+        ac_parts.append(compute_circular_residual_autocorrelation(turn_idatas["D_turn_axial"], turn_models["D_turn_axial"], df_turn, "y_turn_axial", "D_turn_axial"))
+    if "C_seq_axial" in seq_idatas and diag_list["C_seq_axial"]["summary"]["gate_pass"]:
+        ac_parts.append(compute_circular_residual_autocorrelation(seq_idatas["C_seq_axial"], seq_models["C_seq_axial"], df_seq, "y_seq_axial", "C_seq_axial"))
+    ac_tbl = pd.concat(ac_parts, ignore_index=True)
+    ac_tbl.to_csv(TABLE_DIR / "02b_residual_autocorrelation.csv", index=False)
+    print("\nResidual circular autocorrelation (lags 1-3):\n", ac_tbl[["model", "lag", "pairs", "mean", "lo90", "hi90", "null_hi90", "exceeds_null90"]].round(4).to_string(index=False))
+
     # PPCs & Posterior Summaries
     ppc_B = run_ppc(idatas["B_full"], models["B_full"], df_qc["y_ret"].to_numpy(), df_qc,
                     "Model B_full (Heading Retention, 2x2x2)", "06_ppc_model_B_retention")
     ppc_A = run_ppc(idatas["A_simp"], models["A_simp"], df_qc["y_world"].to_numpy(), df_qc,
                     "Model A_simp (World-Frame Heading, 2x2x2 kappa)", "07_ppc_model_A_world")
+    if "D_turn" in turn_idatas and diag_list["D_turn"]["summary"]["gate_pass"]:
+        run_ppc(turn_idatas["D_turn"], turn_models["D_turn"], df_turn["y_turn"].to_numpy(), df_turn,
+                "Model D_turn (Within-Trial Late-Early, 2x2x2)", "07b_ppc_model_D_turn")
 
     res_B = summarise_posteriors(idatas["B_full"], models["B_full"], df_qc, "Model B_full (Heading Retention)")
     res_A = summarise_posteriors(idatas["A_simp"], models["A_simp"], df_qc, "Model A_simp (World-Frame)")
@@ -1827,40 +2161,56 @@ def run_pipeline(
         if ("C_seq_axial" in seq_idatas and diag_list["C_seq_axial"]["summary"]["gate_pass"])
         else None
     )
+    res_D_turn = (
+        summarise_posteriors(turn_idatas["D_turn"], turn_models["D_turn"], df_turn, "Model D_turn (Within-Trial Late-Early)")
+        if ("D_turn" in turn_idatas and diag_list["D_turn"]["summary"]["gate_pass"])
+        else None
+    )
+    res_D_turn_ax = (
+        summarise_posteriors(turn_idatas["D_turn_axial"], turn_models["D_turn_axial"], df_turn, "Model D_turn_axial (Within-Trial 180-deg Axial)", axial=True)
+        if ("D_turn_axial" in turn_idatas and diag_list["D_turn_axial"]["summary"]["gate_pass"])
+        else None
+    )
 
-    all_res = [r for r in [res_B, res_A, res_A_ax, res_C_seq] if r is not None]
+    all_res = [r for r in [res_B, res_A, res_A_ax, res_C_seq, res_D_turn, res_D_turn_ax] if r is not None]
     pd.concat([r["cond"] for r in all_res], ignore_index=True).to_csv(TABLE_DIR / "04_predicted_conditions.csv", index=False)
     pd.concat([r["contrasts"] for r in all_res], ignore_index=True).to_csv(TABLE_DIR / "05_contrasts_kappa_mu.csv", index=False)
     pd.concat([r["interactions"] for r in all_res], ignore_index=True).to_csv(TABLE_DIR / "06_factorial_interactions.csv", index=False)
     pd.concat([r["animals"] for r in all_res], ignore_index=True).to_csv(TABLE_DIR / "07_animal_directions.csv", index=False)
 
-    if res_A_ax is not None or res_C_seq is not None:
-        b_conts = [r["contrasts"] for r in [res_A_ax, res_C_seq] if r is not None]
+    if res_A_ax is not None or res_C_seq is not None or res_D_turn_ax is not None:
+        b_conts = [r["contrasts"] for r in [res_A_ax, res_C_seq, res_D_turn_ax] if r is not None]
         pd.concat(b_conts, ignore_index=True).to_csv(TABLE_DIR / "05b_bipolar_axial_contrasts.csv", index=False)
 
     plot_result_figures(res_B, res_A, res_A_ax, res_C_seq, loos, loio_res, loio_pair, strat_tbl, df_qc)
+    run_order_and_seed_audit(df_qc, res_D_turn, res_D_turn_ax, ac_tbl)
 
     # Optional Sensitivity Suite (including trial_order >= 3 post-decision subset!)
     sens_tbl = None
     if run_sensitivity:
-        print("\nRunning Sensitivity Suite (QC75, No-QC, 0/10/15 s burn-in, trial_order >= 3)...")
+        print("\nRunning Sensitivity Suite...")
         sens_specs = [
-            ("B_qc75", "QC75 (fly >= 0.75)", prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.75, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 13),
-            ("B_noqc", "No QC (all trials)", prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.0, 999, 0.0, False, True, selection_kwargs=selection_kwargs)[0], 14),
-            ("B_b0",   "0 s burn-in",        prepare_vr_cue_data(raw_trials, "mean_hdg_b0", 0.90, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 15),
-            ("B_b10",  "10 s burn-in",       prepare_vr_cue_data(raw_trials, "mean_hdg_b10", 0.90, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 16),
-            ("B_b15",  "15 s burn-in",       prepare_vr_cue_data(raw_trials, "mean_hdg_b15", 0.90, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 17),
-            ("B_tr3",  "Trial order >= 3",   prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.90, 2, 20.0, True, selection_kwargs={**(selection_kwargs or {}), "min_session_trial": 3})[0], 18),
+            ("B_qc90", "QC90 (fly >= 0.90)", prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.90, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 13),
+            ("B_qc75", "QC75 (fly >= 0.75)", prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.75, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 14),
+            ("B_tr3",  "Trial order >= 3",   prepare_vr_cue_data(raw_trials, "mean_hdg_b5", 0.90, 2, 20.0, apply_auto_qc, selection_kwargs={**(selection_kwargs or {}), "min_session_trial": 3})[0], 18),
         ]
+        if "late_bearing" in raw_trials.columns:
+            sens_specs.append(("B_late", "Second half (late)", prepare_vr_cue_data(raw_trials, "late_bearing", 0.90, 2, 20.0, apply_auto_qc, selection_kwargs=selection_kwargs)[0], 19))
+        if "mean_hdg_b0" in raw_trials.columns:
+            sens_specs.extend([
+                ("B_b0",   "0 s burn-in",        prepare_vr_cue_data(raw_trials, "mean_hdg_b0", 0.90, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 15),
+                ("B_b10",  "10 s burn-in",       prepare_vr_cue_data(raw_trials, "mean_hdg_b10", 0.90, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 16),
+                ("B_b15",  "15 s burn-in",       prepare_vr_cue_data(raw_trials, "mean_hdg_b15", 0.90, 2, 20.0, True, selection_kwargs=selection_kwargs)[0], 17),
+            ])
         s_diags = []
-        s_conts = [res_B["contrasts"].assign(spec="Primary (QC90, 5 s)")]
+        s_conts = [res_B["contrasts"].assign(spec="Primary")]
         for snm, slbl, sdf, soff in sens_specs:
             if len(sdf) < 20:
                 continue
             shash = dataframe_hash(sdf, ["animal_id", "session_id", "condition", "y_ret", "trial_order_z", "vr_c"])
             sm, scirc, _, _ = build_cue_model("B_full", sdf)
             sid = fit_or_load_bambi(
-                snm, sm, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=shash,
+                snm, sm, cache_dir=CACHE_DIR, prefix=cache_prefix, data_hash=shash,
                 seed=SEED + soff, draws=DRAWS, tune=TUNE, chains=CHAINS, cores=CORES_MCMC,
                 target_accept=TARGET_ACCEPT, sampler=sampler, force_refit=force_refit,
             )
@@ -1874,7 +2224,7 @@ def run_pipeline(
         sens_tbl.to_csv(TABLE_DIR / "08_sensitivity_contrasts.csv", index=False)
 
         spec_ord = [
-            "Primary (QC90, 5 s)", "QC75 (fly >= 0.75)", "No QC (all trials)",
+            "Primary", "QC90 (fly >= 0.90)", "QC75 (fly >= 0.75)", "Second half (late)",
             "0 s burn-in", "10 s burn-in", "15 s burn-in", "Trial order >= 3",
         ]
         present = [s for s in spec_ord if s in sens_tbl["spec"].unique()]
@@ -1886,7 +2236,7 @@ def run_pipeline(
             ax.axvline(0.0, color=RULE, ls="--", lw=0.7)
             sub = sens_tbl[sens_tbl["contrast"] == cnm].set_index("spec").reindex(present).reset_index()
             for j, r in sub.iterrows():
-                col = BLUE if r["spec"] == "Primary (QC90, 5 s)" else GREY
+                col = BLUE if r["spec"] == "Primary" else GREY
                 ax.errorbar(
                     r["dkappa"], y_s[j],
                     xerr=[[r["dkappa"] - r["dkappa_lo90"]], [r["dkappa_hi90"] - r["dkappa"]]],
@@ -1936,7 +2286,7 @@ def run_pipeline(
             for nm, ta, soff in c22_specs:
                 cm, ccirc, cy, cslopes = build_cue_model(nm, df_c22)
                 cid = fit_or_load_bambi(
-                    nm, cm, cache_dir=CACHE_DIR, prefix="py_vr_unwrap", data_hash=c22_hash,
+                    nm, cm, cache_dir=CACHE_DIR, prefix=cache_prefix, data_hash=c22_hash,
                     seed=SEED + soff, draws=DRAWS, tune=TUNE, chains=CHAINS, cores=CORES_MCMC,
                     target_accept=ta, sampler=sampler, force_refit=force_refit,
                 )
@@ -1949,7 +2299,7 @@ def run_pipeline(
                         slope_cols=cslopes,
                         n_nodes=3 if len(cslopes) >= 3 else (5 if len(cslopes) >= 1 else 7),
                         method="adaptive",
-                        cache_path=CACHE_DIR / f"py_vr_unwrap_loio_{nm}_{c22_hash}.pkl",
+                        cache_path=CACHE_DIR / f"{cache_prefix}_loio_{nm}_{c22_hash}.pkl",
                         force=force_refit, n_jobs=n_jobs,
                         backend=loio_backend, float32=loio_float32,
                     )
@@ -2023,6 +2373,8 @@ def main() -> None:
         sampler=args.sampler,
         loio_backend=args.loio_backend,
         loio_float32=args.loio_float32,
+        input_csv=args.input_csv,
+        out_tag=args.out_tag,
         selection_kwargs=sel_kw,
     )
 

@@ -351,6 +351,18 @@ def add_selection_cli_args(parser: Any) -> None:
         ),
     )
     parser.add_argument(
+        "--input-csv",
+        type=str,
+        default=None,
+        help="Optional override path for trial summary CSV (e.g. cache/codex_reconciled/vr_trials_reconciled.csv).",
+    )
+    parser.add_argument(
+        "--out-tag",
+        type=str,
+        default=None,
+        help="Optional suffix tag for output directories and cache prefixes (e.g. 'reconciled').",
+    )
+    parser.add_argument(
         "--loio-float32",
         action="store_true",
         help="Use float32 with --loio-backend jax (faster on GPU/CPU, ~1e-3 ELPD tolerance).",
@@ -1977,3 +1989,128 @@ def compare_loio_dict(loio_dict: dict[str, dict[str, Any]], family: str = "vonmi
     )
     tbl.insert(1, "family", family)
     return tbl
+
+
+# ── Residual Circular Autocorrelation Diagnostic (lags 1, 2, 3) ──────────────
+
+def compute_circular_residual_autocorrelation(
+    idata: az.InferenceData,
+    model: bmb.Model,
+    df: pd.DataFrame,
+    y_col: str,
+    model_name: str,
+    *,
+    session_col: str = "session_id",
+    order_col: str = "session_trial_order",
+    lags: tuple[int, ...] = (1, 2, 3),
+    n_draws: int = 250,
+    n_perm: int = 400,
+    seed: int = 20261230,
+) -> pd.DataFrame:
+    """Compute circular residual autocorrelation at exact lag steps within sessions.
+
+    Respects session boundaries and trial-order gaps: a pair (t1, t2) enters lag k
+    only when session_id[t1] == session_id[t2] and order[t2] - order[t1] == k.
+    Compares posterior residual correlation against a within-session permutation null.
+    """
+    y = df[y_col].to_numpy(dtype=float)
+    sess = df[session_col].astype(str).to_numpy()
+    pos = pd.to_numeric(df[order_col], errors="coerce").to_numpy(dtype=float)
+
+    nc = int(idata.posterior.sizes["chain"])
+    nd = int(idata.posterior.sizes["draw"])
+    per_chain = max(1, int(np.ceil(n_draws / nc)))
+    draw_sel = np.linspace(0, nd - 1, min(nd, per_chain), dtype=int)
+    sub_idata = xr.DataTree.from_dict({"posterior": idata.posterior.isel(draw=draw_sel)})
+    pred = model.predict(sub_idata, kind="response_params", inplace=False)
+    mu_sub = wrap_pi(pred.posterior["mu"].values).reshape(-1, len(df))[:n_draws]
+    kap_sub = pred.posterior["kappa"].values.reshape(-1, len(df))[:n_draws]
+    del pred, sub_idata
+
+    # Expected unit vector E[exp(i y)] = A1(kappa) * exp(i mu)
+    exp_vec = A_of_kappa(kap_sub) * np.exp(1j * mu_sub)  # (D, N)
+    obs_vec = np.exp(1j * y)[None, :]  # (1, N)
+    resid = obs_vec - exp_vec  # (D, N) complex
+    resid_mean = resid.mean(axis=0)  # (N,) for permutation null
+
+    # Build exact lag pairs respecting session boundaries and trial-order gaps
+    sess_groups: dict[str, np.ndarray] = {}
+    for idx, s in enumerate(sess):
+        sess_groups.setdefault(s, []).append(idx)
+    sess_groups = {s: np.asarray(idxs, dtype=int) for s, idxs in sess_groups.items()}
+
+    rng = np.random.default_rng(seed)
+    rows = []
+    for k in lags:
+        i1_list: list[int] = []
+        i2_list: list[int] = []
+        for s, idxs in sess_groups.items():
+            p_map = {
+                int(round(pos[i])): i
+                for i in idxs
+                if np.isfinite(pos[i]) and np.isfinite(y[i])
+            }
+            for p_val, idx1 in p_map.items():
+                idx2 = p_map.get(p_val + k)
+                if idx2 is not None:
+                    i1_list.append(idx1)
+                    i2_list.append(idx2)
+        n_pairs = len(i1_list)
+        if n_pairs < 5:
+            rows.append(
+                {
+                    "model": model_name,
+                    "y_col": y_col,
+                    "lag": k,
+                    "pairs": n_pairs,
+                    "mean": np.nan,
+                    "lo90": np.nan,
+                    "hi90": np.nan,
+                    "null_mean": np.nan,
+                    "null_lo90": np.nan,
+                    "null_hi90": np.nan,
+                    "exceeds_null90": False,
+                }
+            )
+            continue
+
+        i1 = np.asarray(i1_list, dtype=int)
+        i2 = np.asarray(i2_list, dtype=int)
+        e1 = resid[:, i1]
+        e2 = resid[:, i2]
+        num = np.sum(e1.real * e2.real + e1.imag * e2.imag, axis=1)
+        den = np.sqrt(
+            np.sum(e1.real**2 + e1.imag**2, axis=1)
+            * np.sum(e2.real**2 + e2.imag**2, axis=1)
+        )
+        r_draws = np.where(den > 0, num / den, 0.0)
+        iv = interval_row(r_draws, prob=0.90)
+
+        # Within-session permutation null on posterior-mean residuals
+        null_r = np.empty(n_perm, dtype=float)
+        perm_vec = resid_mean.copy()
+        for pi in range(n_perm):
+            for idxs in sess_groups.values():
+                if len(idxs) > 1:
+                    perm_vec[idxs] = rng.permutation(resid_mean[idxs])
+            pe1 = perm_vec[i1]
+            pe2 = perm_vec[i2]
+            pden = np.sqrt(np.sum(np.abs(pe1) ** 2) * np.sum(np.abs(pe2) ** 2))
+            null_r[pi] = float(np.sum(pe1.real * pe2.real + pe1.imag * pe2.imag) / pden) if pden > 0 else 0.0
+        n_lo, n_hi = np.quantile(null_r, [0.05, 0.95])
+        rows.append(
+            {
+                "model": model_name,
+                "y_col": y_col,
+                "lag": int(k),
+                "pairs": int(n_pairs),
+                "mean": float(iv["mean"]),
+                "lo90": float(iv["low"]),
+                "hi90": float(iv["high"]),
+                "null_mean": float(np.mean(null_r)),
+                "null_lo90": float(n_lo),
+                "null_hi90": float(n_hi),
+                "exceeds_null90": bool(iv["mean"] > n_hi),
+            }
+        )
+    return pd.DataFrame(rows)

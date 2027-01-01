@@ -70,7 +70,8 @@ era5_local <- "D:/ERA5_EnvData"
 era5_share <- "//10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData"
 era5_dir   <- if (dir.exists(era5_local)) era5_local else era5_share
 message("Using ERA5 directory: ", era5_dir)
-p_levels <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
+p_levels    <- c(500, 600, 700, 800, 850, 900, 925, 950, 1000)
+min_step_km <- 5  # minimum step length (km) to count as an in-flight segment on a migration night
 
 # ERA5 annotation is cached per tag year, separately from moth_move2.R's
 # caches (different columns). Delete a year's file to re-annotate it, e.g.
@@ -511,47 +512,56 @@ all_stops <- bind_rows(
   mig_events |> select(individual_local_identifier, date = night,    time = dep_time, lon = dep_lon, lat = dep_lat),
   mig_events |> select(individual_local_identifier, date = arr_date, time = arr_time, lon = arr_lon, lat = arr_lat)
 ) |>
+  filter(!is.na(lon), !is.na(lat)) |>
   distinct() |>
   arrange(individual_local_identifier, date) |>
   group_by(individual_local_identifier) |>
-  mutate(stop_type = case_when(row_number() == 1   ~ "first_dep",
-                               row_number() == n() ~ "final_arr",
-                               TRUE                ~ "stop")) |>
+  mutate(stop_type = factor(
+    case_when(row_number() == 1   ~ "First departure",
+              row_number() == n() ~ "Final arrival",
+              TRUE                ~ "Stopover"),
+    levels = c("First departure", "Stopover", "Final arrival")
+  )) |>
   ungroup()
 
+mig_arrows <- filter(mig_events, !is.na(dep_lon), !is.na(arr_lon))
+n_arrow_moths <- n_distinct(mig_arrows$individual_local_identifier)
+
 p_cand_map <- ggplot() +
-  geom_sf(data = world, fill = "grey20", colour = "grey40", linewidth = 0.2) +
+  geom_sf(data = world, fill = "grey96", colour = "grey65", linewidth = 0.25) +
   geom_path(data = locs, aes(lon, lat, group = individual_local_identifier),
-            colour = "grey60", linewidth = 0.3, alpha = 0.5) +
-  geom_segment(data = filter(mig_events, !is.na(dep_lon), !is.na(arr_lon)),
+            colour = "grey75", linewidth = 0.3, alpha = 0.7) +
+  geom_segment(data = mig_arrows,
                aes(dep_lon, dep_lat, xend = arr_lon, yend = arr_lat,
                    colour = factor(tag_year)),
-               linewidth = 0.8, linetype = "dashed",
-               arrow = arrow(length = unit(0.15, "cm"), type = "closed")) +
-  geom_point(data = filter(all_stops, stop_type == "stop"), aes(lon, lat),
-             colour = "white", size = 2, shape = 21, fill = "grey40") +
-  geom_point(data = filter(all_stops, stop_type == "first_dep"), aes(lon, lat),
-             colour = "#4DAF4A", size = 3, shape = 16) +
-  geom_point(data = filter(all_stops, stop_type == "final_arr"), aes(lon, lat),
-             colour = "#FF7F00", size = 3, shape = 17) +
-  scale_colour_manual(values = setNames(year_legend$colour, year_legend$tag_year), name = "Tag year") +
+               linewidth = 0.85,
+               arrow = arrow(length = unit(0.18, "cm"), type = "closed")) +
+  geom_point(data = all_stops,
+             aes(lon, lat, shape = stop_type, fill = stop_type, size = stop_type),
+             colour = "grey15", stroke = 0.6) +
+  scale_colour_manual(values = setNames(year_legend$colour, year_legend$tag_year),
+                      name = "Year") +
+  scale_shape_manual(values = c("First departure" = 21, "Stopover" = 21, "Final arrival" = 24),
+                     name = "Roost") +
+  scale_fill_manual(values = c("First departure" = "white", "Stopover" = "grey65", "Final arrival" = "grey15"),
+                    name = "Roost") +
+  scale_size_manual(values = c("First departure" = 2.8, "Stopover" = 1.8, "Final arrival" = 2.8),
+                    name = "Roost") +
   coord_sf(xlim = map_xlim, ylim = map_ylim, expand = FALSE) +
-  labs(title   = paste0(nrow(mig_events), " candidate migration night(s), Acherontia atropos 2024-2026"),
-       x = "Longitude", y = "Latitude",
-       caption = "Green = first departure | white = stop | orange = final arrival") +
-  theme_minimal() +
-  theme(plot.background  = element_rect(fill = "black", colour = "black"),
-        panel.background = element_rect(fill = "grey10", colour = NA),
-        panel.grid       = element_line(colour = "grey25"),
-        axis.text        = element_text(colour = "grey70", size = 8),
-        axis.title       = element_text(colour = "grey70"),
-        plot.title       = element_text(colour = "white"),
-        plot.caption     = element_text(colour = "grey60"),
-        legend.text      = element_text(colour = "grey80"),
-        legend.title     = element_text(colour = "white"))
+  annotation_scale(location = "bl", width_hint = 0.2) +
+  labs(title    = sprintf("Overnight migration flights (\u2265 %d km), 2024\u20132026", min_displacement_km),
+       subtitle = sprintf("%d single-night flights across %d moths; arrows link departure to next-day arrival (grey = full tracks)",
+                          nrow(mig_arrows), n_arrow_moths),
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.background = element_rect(fill = "#EAF2F8", colour = NA),
+        plot.background  = element_rect(fill = "white", colour = NA),
+        panel.grid       = element_line(colour = "grey90", linewidth = 0.25),
+        plot.title       = element_text(face = "bold", size = 14),
+        plot.subtitle    = element_text(colour = "grey30", size = 10.5))
 print(p_cand_map)
 save_plot_retry(file.path(out_dir, "candidate_migration_nights_all.png"), p_cand_map,
-                width = 10, height = 11, dpi = 300)
+                width = 10, height = 11, dpi = 300, bg = "white")
 
 ## ---- Qualifying migration nights ------------------------------------------
 good_nights <- purrr::map(ann_list, \(a) find_complete_nights(
@@ -655,51 +665,130 @@ df_annotated |>
 ## ---- Wind selectivity: multi-night summary ----------------------------------
 # Compare wind support at (a) random level, (b) actual flight level, (c) best
 # level. Null expectation = mean across all available pressure levels per fix.
+# Pull flight segments directly from all solar migration nights (>= 50 km in
+# individual_night) rather than find_complete_nights(), which only checks the
+# single step straddling 00:00 UTC and drops pre-/post-midnight flights
+# (including all 2026 WildCloud barometric nights). Filter to moving steps
+# (dist_prev >= min_step_km) so stationary roost fixes don't dilute headings,
+# speeds, or flight-level wind support.
 ws_lvl_cols <- intersect(paste0("wind_support_", p_levels), names(df_annotated))
 
-mig_fixes <- purrr::map(seq_len(nrow(good_nights)), \(i) {
-  ni <- good_nights[i, ]
-  df_annotated |>
-    filter(individual_local_identifier == ni$individual_local_identifier,
-           timestamp >= ni$t_dep, timestamp <= ni$t_arr) |>
-    mutate(night_date = ni$night_date)
-}) |> list_rbind()
-message("mig_fixes rows: ", nrow(mig_fixes))
+mig_fixes <- df_annotated |>
+  mutate(night_date = as.Date(as.POSIXct(
+    as.numeric(timestamp) + lon / 15 * 3600 - 12 * 3600,
+    origin = "1970-01-01", tz = "UTC"
+  ))) |>
+  inner_join(mig_nights_df |> select(individual_local_identifier, night_date = night),
+             by = c("individual_local_identifier", "night_date")) |>
+  filter(!is_deploy, !is.na(dist_prev), dist_prev >= min_step_km)
+
+n_mig_nights <- n_distinct(paste(mig_fixes$individual_local_identifier, mig_fixes$night_date))
+message("mig_fixes flight segments (>= ", min_step_km, " km): ", nrow(mig_fixes),
+        " across ", n_mig_nights, " migration nights (",
+        n_distinct(mig_fixes$individual_local_identifier), " moths)")
 
 if (nrow(mig_fixes) > 0) {
+  year_pal <- setNames(year_legend$colour, year_legend$tag_year)
+
   ## Heading distribution during migration flights
   heading_df <- filter(mig_fixes, !is.na(bearing))
+  pct_ssw <- mean(heading_df$bearing >= SSW_MIN & heading_df$bearing <= SSW_MAX) * 100
+  # 16 compass sectors (22.5 deg wide) are far easier to read than 10 deg needles
+  sector_breaks <- seq(0, 360, by = 22.5)
+  max_sector_n  <- max(table(cut(heading_df$bearing, breaks = sector_breaks, include.lowest = TRUE)))
+
   p_heading_rose <- ggplot(heading_df, aes(bearing, fill = factor(tag_year))) +
-    geom_histogram(breaks = seq(0, 360, by = 10), colour = "white", linewidth = 0.2) +
-    geom_vline(xintercept = c(SSW_MIN, SSW_MAX), linetype = "dashed", colour = "grey30") +
+    annotate("rect", xmin = SSW_MIN, xmax = SSW_MAX, ymin = 0, ymax = max_sector_n + 2,
+             fill = "#FDE68A", alpha = 0.35) +
+    geom_histogram(breaks = sector_breaks, colour = "white", linewidth = 0.35) +
+    geom_vline(xintercept = c(SSW_MIN, SSW_MAX), linetype = "dashed",
+               colour = "#92400E", linewidth = 0.6) +
+    annotate("text", x = mean(c(SSW_MIN, SSW_MAX)), y = max_sector_n + 1.1,
+             label = "Expected autumn\nheading (SSE-WSW)",
+             colour = "#78350F", fontface = "bold", size = 3.2, lineheight = 0.95) +
     coord_polar(start = 0) +
     scale_x_continuous(limits = c(0, 360), breaks = seq(0, 315, by = 45),
                        labels = c("N", "NE", "E", "SE", "S", "SW", "W", "NW")) +
-    scale_fill_manual(values = setNames(year_legend$colour, year_legend$tag_year), name = "Tag year") +
-    labs(title    = expression(italic("Acherontia atropos") ~ "— heading during migration flights"),
-         subtitle = sprintf("%d fixes across %d qualifying night(s)  |  dashed = SSW window",
-                            nrow(heading_df), nrow(good_nights)),
-         x = NULL, y = "Count") +
-    theme_bw(base_size = 12)
+    scale_y_continuous(breaks = seq(0, max_sector_n + 2, by = max(1, ceiling(max_sector_n / 4)))) +
+    scale_fill_manual(values = year_pal, name = "Year") +
+    labs(title    = "Flight directions during migration nights",
+         subtitle = sprintf("%d flight segments (>= %d km) across %d nights  |  %.0f%% within expected SSE-WSW autumn sector",
+                            nrow(heading_df), min_step_km, n_mig_nights, pct_ssw),
+         caption  = "Bar length = number of flight segments per 22.5° compass sector; shaded wedge = expected autumn direction (157.5°-247.5°)",
+         x = NULL, y = "Number of flight segments") +
+    theme_minimal(base_size = 12) +
+    theme(plot.title       = element_text(face = "bold", size = 14),
+          plot.subtitle    = element_text(colour = "grey30", size = 10.5),
+          plot.caption     = element_text(colour = "grey45", size = 9, hjust = 0),
+          axis.text.x      = element_text(face = "bold", size = 11, colour = "grey20"),
+          panel.grid.major = element_line(colour = "grey85", linewidth = 0.35),
+          panel.grid.minor = element_blank(),
+          plot.background  = element_rect(fill = "white", colour = NA))
   print(p_heading_rose)
-  save_plot_retry(file.path(out_dir, "migration_heading_rose.pdf"), p_heading_rose, width = 7, height = 7)
+  save_plot_retry(file.path(out_dir, "migration_heading_rose.pdf"), p_heading_rose, width = 8, height = 7.5)
 
   ## Flight speed distribution during migration flights
-  speed_df <- filter(mig_fixes, !is.na(ground_speed), is.finite(ground_speed), ground_speed >= 0)
+  speed_df <- mig_fixes |>
+    filter(!is.na(ground_speed), is.finite(ground_speed), ground_speed >= 0) |>
+    mutate(source_label = case_when(
+      source == "Movebank Tinyfox"        ~ "2024 — Sigfox (TinyFox)",
+      source == "Movebank Nanofox"        ~ "2025 — Sigfox (NanoFox)",
+      str_starts(source, "WildCloud")     ~ "2026 — Sigfox (WildCloud)",
+      source == "CTT"                     ~ "2026 — Bluetooth (CTT)",
+      TRUE                                ~ paste0(tag_year, " — ", source)
+    ))
   if (nrow(speed_df) > 0) {
-    med_speed <- median(speed_df$ground_speed)
-    p99_speed <- quantile(speed_df$ground_speed, 0.99)   # view clip only; no data dropped
-    p_speed_hist <- ggplot(speed_df, aes(ground_speed, fill = source)) +
-      geom_histogram(bins = 40, colour = "white", linewidth = 0.2) +
-      geom_vline(xintercept = med_speed, linetype = "dashed", colour = "grey30") +
-      coord_cartesian(xlim = c(0, p99_speed)) +
-      labs(title    = expression(italic("Acherontia atropos") ~ "— flight speed during migration flights"),
-           subtitle = sprintf("%d fixes  |  median %.1f m/s  |  view clipped at 99th pct (%.1f m/s)",
-                              nrow(speed_df), med_speed, p99_speed),
-           x = "Ground speed (m/s)", y = "Count", fill = NULL) +
-      theme_bw(base_size = 12)
+    med_speed    <- median(speed_df$ground_speed)
+    # Clip view above 25 m/s (90 km/h) so extreme jump/release-time outliers
+    # don't leave half the plot blank; report any clipped points explicitly.
+    speed_cap    <- 25
+    n_clipped    <- sum(speed_df$ground_speed > speed_cap)
+    clipped_vals <- sort(round(speed_df$ground_speed[speed_df$ground_speed > speed_cap], 1))
+    speed_pal    <- c(
+      "2024 — Sigfox (TinyFox)"   = unname(year_pal["2024"]),
+      "2025 — Sigfox (NanoFox)"   = unname(year_pal["2025"]),
+      "2026 — Sigfox (WildCloud)" = "#6EE7B7",
+      "2026 — Bluetooth (CTT)"    = unname(year_pal["2026"])
+    )
+    extra_src <- setdiff(unique(speed_df$source_label), names(speed_pal))
+    if (length(extra_src)) speed_pal <- c(speed_pal, setNames(rep("grey50", length(extra_src)), extra_src))
+
+    sub_txt <- sprintf("%d flight segments (>= %d km) across %d nights  |  median %.1f m/s (%.0f km/h)%s",
+                       nrow(speed_df), min_step_km, n_mig_nights, med_speed, med_speed * 3.6,
+                       if (n_clipped > 0) sprintf("  |  %d outlier%s > %.0f m/s (%s m/s) not shown",
+                                                  n_clipped, if (n_clipped == 1) "" else "s",
+                                                  speed_cap, paste(clipped_vals, collapse = ", ")) else "")
+    p_speed_hist <- ggplot(filter(speed_df, ground_speed <= speed_cap),
+                           aes(ground_speed, fill = source_label)) +
+      geom_histogram(binwidth = 1, boundary = 0, colour = "white", linewidth = 0.35) +
+      geom_vline(xintercept = med_speed, linetype = "dashed", colour = "grey15", linewidth = 0.7) +
+      geom_vline(xintercept = vmp_use, linetype = "dotted", colour = "#1D4ED8", linewidth = 0.8) +
+      annotate("label", x = med_speed - 0.3, y = Inf, vjust = 1.25, hjust = 1,
+               label = sprintf("Median\n%.1f m/s\n(%.0f km/h)", med_speed, med_speed * 3.6),
+               size = 3, fill = "white", alpha = 0.9, linewidth = 0.2, lineheight = 0.95) +
+      annotate("label", x = vmp_use + 0.35, y = Inf, vjust = 1.25, hjust = 0,
+               label = sprintf("Still-air flight speed (~%.1f m/s)\nFaster = tailwind assistance", vmp_use),
+               size = 3, colour = "#1E3A8A", fill = "#EFF6FF", linewidth = 0.2, lineheight = 0.95) +
+      scale_x_continuous(limits = c(0, speed_cap), breaks = seq(0, speed_cap, by = 5),
+                         sec.axis = sec_axis(~ . * 3.6, name = "Average ground speed (km/h)",
+                                             breaks = seq(0, speed_cap * 3.6, by = 15))) +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.28)),
+                         breaks = scales::pretty_breaks(5)) +
+      scale_fill_manual(values = speed_pal, name = "Tag type") +
+      labs(title    = "Ground speed of flight segments on migration nights",
+           subtitle = sub_txt,
+           caption  = "Average straight-line speed across each moving segment (>= 5 km); low values (< 4 m/s) include resting time during multi-hour gaps.",
+           x = "Average ground speed (m/s)", y = "Number of flight segments") +
+      theme_minimal(base_size = 12) +
+      theme(plot.title       = element_text(face = "bold", size = 14),
+            plot.subtitle    = element_text(colour = "grey30", size = 9.8),
+            plot.caption     = element_text(colour = "grey45", size = 9, hjust = 0),
+            panel.grid.minor = element_blank(),
+            legend.position  = "bottom",
+            plot.background  = element_rect(fill = "white", colour = NA)) +
+      guides(fill = guide_legend(nrow = 2))
     print(p_speed_hist)
-    save_plot_retry(file.path(out_dir, "migration_speed_histogram.pdf"), p_speed_hist, width = 8, height = 5)
+    save_plot_retry(file.path(out_dir, "migration_speed_histogram.pdf"), p_speed_hist, width = 9.2, height = 5.8)
   }
 
   if (length(ws_lvl_cols) > 0) {
@@ -733,29 +822,70 @@ if (nrow(mig_fixes) > 0) {
         .groups     = "drop"
       )
 
-    ws_long <- ws_night |>
-      select(individual_local_identifier, tag_year, night_date,
-             `Random\n(above ground)` = ws_null,
-             `Observed\n(flight level)` = ws_flight,
-             `Best available` = ws_best) |>
-      pivot_longer(-c(individual_local_identifier, tag_year, night_date),
-                   names_to = "level", values_to = "ws_ms") |>
-      mutate(level = factor(level, levels = c("Random\n(above ground)",
-                                              "Observed\n(flight level)", "Best available")))
+    # Run paired Wilcoxon tests before plotting so p-values can be shown cleanly
+    # n = complete pairs only: wilcox.test drops pairs with an NA
+    n_night_pairs <- sum(complete.cases(ws_night$ws_flight, ws_night$ws_null))
+    wt <- if (n_night_pairs >= 3) {
+      wilcox.test(ws_night$ws_flight, ws_night$ws_null, paired = TRUE, alternative = "greater")
+    } else NULL
+    ws_indiv <- ws_night |>
+      group_by(individual_local_identifier) |>
+      summarise(ws_flight = mean(ws_flight, na.rm = TRUE),
+                ws_null   = mean(ws_null,   na.rm = TRUE), .groups = "drop")
+    n_indiv_pairs <- sum(complete.cases(ws_indiv$ws_flight, ws_indiv$ws_null))
+    wt_ind <- if (n_indiv_pairs >= 3) {
+      wilcox.test(ws_indiv$ws_flight, ws_indiv$ws_null, paired = TRUE, alternative = "greater")
+    } else NULL
 
-    p_ws_comp <- ggplot(ws_long, aes(level, ws_ms)) +
-      geom_line(aes(group = paste(individual_local_identifier, night_date)),
-                colour = "grey70", linewidth = 0.5) +
-      geom_boxplot(aes(fill = level), alpha = 0.6, width = 0.4, outlier.shape = NA) +
-      geom_jitter(aes(colour = factor(tag_year)), width = 0.07, size = 2.5) +
-      geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
-      scale_fill_manual(values = c("grey70", "#E69F00", "#009E73"), guide = "none") +
-      scale_colour_manual(values = setNames(year_legend$colour, year_legend$tag_year), name = "Tag year") +
-      labs(title    = expression(italic("Acherontia atropos") ~ "— wind support during migration"),
-           subtitle = sprintf("%d qualifying nights, %d individuals", nrow(ws_night),
-                              n_distinct(ws_night$individual_local_identifier)),
+    lvl_labels <- c("Random altitude\n(above ground)",
+                    "Moth's chosen\naltitude",
+                    "Best tailwind\navailable aloft")
+    # Deterministic per-night horizontal offset shared by lines AND points so
+    # every paired line lands directly on its three dots.
+    ws_night_idx <- ws_night |>
+      arrange(tag_year, individual_local_identifier, night_date) |>
+      mutate(night_id = paste(individual_local_identifier, night_date),
+             x_off    = seq(-0.10, 0.10, length.out = n()))
+
+    ws_long <- ws_night_idx |>
+      select(night_id, individual_local_identifier, tag_year, night_date, x_off,
+             !!lvl_labels[1] := ws_null,
+             !!lvl_labels[2] := ws_flight,
+             !!lvl_labels[3] := ws_best) |>
+      pivot_longer(all_of(lvl_labels), names_to = "level", values_to = "ws_ms") |>
+      mutate(level = factor(level, levels = lvl_labels),
+             x_pos = as.numeric(level) + x_off)
+
+    y_rng <- range(ws_long$ws_ms, na.rm = TRUE)
+    p_ws_comp <- ggplot(ws_long, aes(x = as.numeric(level), y = ws_ms)) +
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = 0, ymax = Inf,
+               fill = "#ECFDF5", alpha = 0.45) +
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = 0,
+               fill = "#FEF2F2", alpha = 0.45) +
+      geom_hline(yintercept = 0, linetype = "dashed", colour = "grey35", linewidth = 0.6) +
+      geom_boxplot(aes(group = level, fill = level), alpha = 0.55, width = 0.42,
+                   outlier.shape = NA, colour = "grey25") +
+      geom_line(aes(x = x_pos, group = night_id), colour = "grey55", linewidth = 0.45, alpha = 0.75) +
+      geom_point(aes(x = x_pos, colour = factor(tag_year)), size = 2.6, alpha = 0.9) +
+      annotate("text", x = 0.52, y = max(y_rng[2] * 0.97, 2),
+               label = "+ Tailwind (helps flight)", hjust = 0, vjust = 1,
+               colour = "#065F46", fontface = "bold", size = 3.3) +
+      annotate("text", x = 3.48, y = min(y_rng[1] * 0.97, -2),
+               label = "- Headwind (opposes flight)", hjust = 1, vjust = 0,
+               colour = "#991B1B", fontface = "bold", size = 3.3) +
+      scale_x_continuous(breaks = 1:3, labels = lvl_labels, limits = c(0.45, 3.55)) +
+      scale_fill_manual(values = c("grey78", "#F59E0B", "#10B981"), guide = "none") +
+      scale_colour_manual(values = year_pal, name = "Year") +
+      labs(title    = "Tailwind experienced vs. available aloft",
+           subtitle = "Each grey line links one night across all three altitude scenarios",
            x = NULL, y = "Mean nightly wind support (m/s)") +
-      theme_bw(base_size = 12)
+      theme_minimal(base_size = 12) +
+      theme(plot.title         = element_text(face = "bold", size = 12.5),
+            plot.subtitle      = element_text(colour = "grey35", size = 9.5),
+            panel.grid.major.x = element_blank(),
+            panel.grid.minor   = element_blank(),
+            legend.position    = "bottom",
+            plot.background    = element_rect(fill = "white", colour = NA))
 
     # % of fixes at the optimal pressure level vs terrain-aware chance
     # Aggregate per individual so multiple nights do not stack past 100%.
@@ -763,52 +893,83 @@ if (nrow(mig_fixes) > 0) {
       filter(!is.na(at_best_wind)) |>
       group_by(individual_local_identifier, tag_year) |>
       summarise(
-        at_best_pct = mean(at_best_wind, na.rm = TRUE) * 100,
-        n_nights    = n_distinct(night_date),
+        n_best      = sum(at_best_wind, na.rm = TRUE),
         n_fixes     = n(),
+        n_nights    = n_distinct(night_date),
+        at_best_pct = mean(at_best_wind, na.rm = TRUE) * 100,
         .groups     = "drop"
+      ) |>
+      mutate(
+        short_id  = paste0(sub("^Ach_atr_\\d{4}_", "", individual_local_identifier),
+                           " (", tag_year, ")"),
+        bar_label = sprintf("%.0f%% (%d/%d fix%s)",
+                            at_best_pct, n_best, n_fixes, if_else(n_fixes == 1, "", "es"))
       )
+
     if (nrow(at_best_indiv) > 0) {
       chance_pct <- mean(ws_night$chance_pct, na.rm = TRUE)
       if (!is.finite(chance_pct)) chance_pct <- 100 / length(p_levels)
       p_at_best <- ggplot(at_best_indiv,
-                          aes(reorder(individual_local_identifier, at_best_pct), at_best_pct,
+                          aes(reorder(short_id, at_best_pct), at_best_pct,
                               fill = factor(tag_year))) +
-        geom_col(alpha = 0.8) +
-        geom_hline(yintercept = chance_pct, linetype = "dashed", colour = "grey40") +
-        annotate("text", x = 0.6, y = chance_pct, label = sprintf("Chance (%.0f%%)", chance_pct),
-                 hjust = 0, vjust = -0.4, colour = "grey40", size = 3.5) +
-        scale_fill_manual(values = setNames(year_legend$colour, year_legend$tag_year), guide = "none") +
-        coord_flip(ylim = c(0, 100)) +
-        labs(title = "% fixes at optimal wind level", x = NULL,
-             y = "% of migration-night fixes at best pressure level") +
-        theme_bw(base_size = 12)
-      p_selectivity <- plot_grid(p_ws_comp, p_at_best, ncol = 2, rel_widths = c(1.6, 1),
-                                 labels = c("A", "B"))
+        geom_vline(xintercept = 0, colour = "grey85") +
+        geom_col(alpha = 0.85, width = 0.68) +
+        geom_text(aes(label = bar_label), hjust = -0.08, size = 2.9, colour = "grey20") +
+        geom_hline(yintercept = chance_pct, linetype = "dashed", colour = "grey35", linewidth = 0.6) +
+        annotate("label", x = nrow(at_best_indiv) + 1.0, y = chance_pct,
+                 label = sprintf("Random chance (%.0f%%)", chance_pct),
+                 hjust = 0, vjust = 0.5, colour = "grey25", fill = "white",
+                 linewidth = 0.2, size = 3.0) +
+        scale_fill_manual(values = year_pal, guide = "none") +
+        scale_x_discrete(expand = expansion(add = c(0.6, 1.6))) +
+        scale_y_continuous(limits = c(0, 128), breaks = seq(0, 100, by = 25),
+                           labels = \(x) paste0(x, "%"),
+                           expand = expansion(mult = c(0, 0.02))) +
+        coord_flip(clip = "off") +
+        labs(title    = "Time spent at the single best wind altitude",
+             subtitle = "Share of migration-night flight segments matching the best tailwind level",
+             x = NULL, y = "% of flight segments at best altitude") +
+        theme_minimal(base_size = 11.5) +
+        theme(plot.title         = element_text(face = "bold", size = 12.5),
+              plot.subtitle      = element_text(colour = "grey35", size = 9.5),
+              axis.text.y        = element_text(size = 8.5),
+              panel.grid.major.y = element_blank(),
+              panel.grid.minor   = element_blank(),
+              plot.margin        = margin(12, 16, 6, 6),
+              plot.background    = element_rect(fill = "white", colour = NA))
+
+      stat_txt <- if (!is.null(wt)) {
+        sprintf("Paired Wilcoxon test (chosen > random): p = %.2f across %d nights (%d moths)",
+                wt$p.value, n_night_pairs, n_distinct(ws_night$individual_local_identifier))
+      } else {
+        sprintf("%d nights across %d moths", nrow(ws_night), n_distinct(ws_night$individual_local_identifier))
+      }
+      p_selectivity <- (p_ws_comp | p_at_best) +
+        plot_layout(widths = c(1.25, 1), guides = "collect") +
+        plot_annotation(
+          title      = "Do migrating Death's-head hawkmoths choose altitudes with better tailwinds?",
+          subtitle   = paste0(stat_txt, "  |  2024-2026 barometric Sigfox tags (CTT lacks pressure)"),
+          tag_levels = "A",
+          theme = theme(plot.title      = element_text(face = "bold", size = 14.5),
+                        plot.subtitle   = element_text(colour = "grey30", size = 10.2),
+                        legend.position = "bottom",
+                        plot.background = element_rect(fill = "white", colour = NA))
+        )
     } else {
       message("at_best_wind all NA (no flight pressure recorded) — saving panel A only")
       p_selectivity <- p_ws_comp
     }
     print(p_selectivity)
     save_plot_retry(file.path(out_dir, "wind_selectivity_summary.pdf"), p_selectivity,
-                    width = 14, height = 6)
+                    width = 14.5, height = 8.0)
 
     # Is observed wind support greater than random?
     # Report both night-level and individual-mean paired tests (avoids pseudoreplication).
-    # n = complete pairs only: wilcox.test drops pairs with an NA
-    n_night_pairs <- sum(complete.cases(ws_night$ws_flight, ws_night$ws_null))
-    if (n_night_pairs >= 3) {
-      wt <- wilcox.test(ws_night$ws_flight, ws_night$ws_null, paired = TRUE, alternative = "greater")
+    if (!is.null(wt)) {
       message(sprintf("Wilcoxon signed-rank (nights, observed > random): V = %.0f, p = %.4f, n = %d nights",
                       wt$statistic, wt$p.value, n_night_pairs))
     }
-    ws_indiv <- ws_night |>
-      group_by(individual_local_identifier) |>
-      summarise(ws_flight = mean(ws_flight, na.rm = TRUE),
-                ws_null   = mean(ws_null,   na.rm = TRUE), .groups = "drop")
-    n_indiv_pairs <- sum(complete.cases(ws_indiv$ws_flight, ws_indiv$ws_null))
-    if (n_indiv_pairs >= 3) {
-      wt_ind <- wilcox.test(ws_indiv$ws_flight, ws_indiv$ws_null, paired = TRUE, alternative = "greater")
+    if (!is.null(wt_ind)) {
       message(sprintf("Wilcoxon signed-rank (individuals, observed > random): V = %.0f, p = %.4f, n = %d individuals",
                       wt_ind$statistic, wt_ind$p.value, n_indiv_pairs))
     }

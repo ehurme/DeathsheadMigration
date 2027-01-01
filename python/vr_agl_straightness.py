@@ -65,6 +65,7 @@ from vr_unwrap_common import (  # noqa: E402
     circ_mean_rad,
     compare_loio_dict,
     compare_trial_loo,
+    compute_circular_residual_autocorrelation,
     compute_loio_beta,
     compute_loio_vonmises,
     compute_trial_loo,
@@ -112,12 +113,16 @@ def prepare_agl_data(
     raw_df: pd.DataFrame,
     filter_complete_animals: bool = True,
     apply_auto_qc: bool = True,
+    matched_triplets: bool = False,
+    use_late_r: bool = False,
     selection_kwargs: dict[str, Any] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str]:
     d = raw_df.copy()
     d["cfg_base"] = d["config_file"].astype(str).map(lambda s: Path(s).name)
     m = d["cfg_base"].str.extract(AGL_REGEX)
     d = d.loc[m[0].notna()].copy()
+    if "family" in d.columns:
+        d = d.loc[d["family"].astype(str) == "AGL"].copy()
     d, filter_tag = apply_selection_filter(d, **(selection_kwargs or {}))
     m = d["cfg_base"].str.extract(AGL_REGEX)
     d["agl_m"] = m[0].astype(int)
@@ -134,6 +139,10 @@ def prepare_agl_data(
     d["y_world"] = deg2rad_wrap(d["mean_hdg_b5"].to_numpy(float))
     d["start_rad"] = deg2rad_wrap(d["start_heading_deg"].to_numpy(float))
     d["y_ret"] = wrap_pi(d["y_world"].to_numpy(float) - d["start_rad"].to_numpy(float))
+    if "early_bearing" in d.columns and "late_bearing" in d.columns:
+        er = deg2rad_wrap(pd.to_numeric(d["early_bearing"], errors="coerce").to_numpy(float))
+        lr = deg2rad_wrap(pd.to_numeric(d["late_bearing"], errors="coerce").to_numpy(float))
+        d["y_turn"] = wrap_pi(lr - er)
     d["pass_qc90"] = (
         d["prop_flying"].notna()
         & (d["prop_flying"] >= MIN_PROP_FLYING)
@@ -145,9 +154,18 @@ def prepare_agl_data(
     d["is_placeholder"] = d["animal_id"].astype(str).str.contains(":VR", regex=False)
 
     # Guard Beta response strictly inside (0, 1)
-    d["R_rot_b5_beta"] = np.clip(d["R_rot_b5"].to_numpy(float), 1e-6, 1.0 - 1e-6)
+    r_src = d["late_R"].to_numpy(float) if (use_late_r and "late_R" in d.columns) else d["R_rot_b5"].to_numpy(float)
+    d["R_rot_b5"] = r_src
+    d["R_rot_b5_beta"] = np.clip(r_src, 1e-6, 1.0 - 1e-6)
 
-    qc_mask = d["pass_qc90"] if apply_auto_qc else np.ones(len(d), dtype=bool)
+    if matched_triplets and "in_agl_triplet" in d.columns:
+        qc_mask = d["in_agl_triplet"].astype(bool)
+    elif apply_auto_qc:
+        qc_mask = d["pass_qc90"]
+    elif "late_ok" in d.columns:
+        qc_mask = d["late_ok"].astype(bool)
+    else:
+        qc_mask = np.ones(len(d), dtype=bool)
     agl_qc_all = d.loc[
         qc_mask
         & np.isfinite(d["R_rot_b5"])
@@ -266,15 +284,26 @@ def write_audit_tables_and_raw_plots(
     ax.set_title("C. Movement-vector straightness (R_mov_b5)", fontweight="bold", loc="left")
 
     ax = axes[1, 1]
-    for i, lvl in enumerate(AGL_LEVELS):
-        vals = df_agl.loc[df_agl["agl_f"] == lvl, "median_tortuosity"].dropna().to_numpy()
-        ax.scatter(i + rng.uniform(-0.14, 0.14, len(vals)), vals, s=11, color=AGL_COLS[lvl], alpha=0.28, lw=0)
-        ax.scatter(i, np.median(vals), s=36, color=INK, zorder=5)
-    ax.set_yscale("log")
+    has_tort = "median_tortuosity" in df_agl.columns and df_agl["median_tortuosity"].notna().any()
+    if has_tort:
+        for i, lvl in enumerate(AGL_LEVELS):
+            vals = df_agl.loc[df_agl["agl_f"] == lvl, "median_tortuosity"].dropna().to_numpy()
+            ax.scatter(i + rng.uniform(-0.14, 0.14, len(vals)), vals, s=11, color=AGL_COLS[lvl], alpha=0.28, lw=0)
+            ax.scatter(i, np.median(vals), s=36, color=INK, zorder=5)
+        ax.set_yscale("log")
+        ax.set_ylabel("Median tortuosity")
+        ax.set_title("D. Local 15-frame tortuosity (log scale)", fontweight="bold", loc="left")
+    elif "late_turn_dps" in df_agl.columns and df_agl["late_turn_dps"].notna().any():
+        for i, lvl in enumerate(AGL_LEVELS):
+            vals = df_agl.loc[df_agl["agl_f"] == lvl, "late_turn_dps"].dropna().to_numpy()
+            ax.scatter(i + rng.uniform(-0.14, 0.14, len(vals)), vals, s=11, color=AGL_COLS[lvl], alpha=0.28, lw=0)
+            ax.scatter(i, np.median(vals), s=36, color=INK, zorder=5)
+        ax.set_ylabel("Absolute turning speed (°/s)")
+        ax.set_title("D. Local turning rate in second half (late_turn_dps)", fontweight="bold", loc="left")
+    else:
+        ax.axis("off")
     ax.set_xticks(x_pos)
     ax.set_xticklabels(AGL_LEVELS)
-    ax.set_ylabel("Median tortuosity")
-    ax.set_title("D. Local 15-frame tortuosity (log scale)", fontweight="bold", loc="left")
 
     fig.suptitle(
         "Col de Jaman AGL experiment: raw within-trial path straightness (complete-design QC90)",
@@ -357,13 +386,14 @@ def write_audit_tables_and_raw_plots(
     fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.4))
     ax = axes[0, 0]
     ax.axhline(0, color=RULE, ls="--", lw=0.8)
+    alt_col = "mean_altitude_m" if ("mean_altitude_m" in agl_all.columns and agl_all["mean_altitude_m"].notna().any()) else "agl_m"
     for i, lvl in enumerate(AGL_LEVELS):
-        vals = agl_all.loc[agl_all["agl_f"] == lvl, "mean_altitude_m"].dropna().to_numpy()
+        vals = agl_all.loc[agl_all["agl_f"] == lvl, alt_col].dropna().to_numpy()
         ax.scatter(i + rng.uniform(-0.15, 0.15, len(vals)), vals, s=9, color=AGL_COLS[lvl], alpha=0.25, lw=0)
     ax.set_xticks(x_pos)
     ax.set_xticklabels(AGL_LEVELS)
-    ax.set_ylabel("mean_altitude_m (m)")
-    ax.set_title(f"A. Realized mean_altitude_m across all {len(agl_all)} trials", fontweight="bold", loc="left")
+    ax.set_ylabel(f"{alt_col} (m)")
+    ax.set_title(f"A. Realized {alt_col} across all {len(agl_all)} trials", fontweight="bold", loc="left")
 
     ax = axes[0, 1]
     pcts = [100.0 * agl_all.loc[agl_all["agl_f"] == lvl, "pass_qc90"].mean() for lvl in AGL_LEVELS]
@@ -450,7 +480,7 @@ def build_agl_model(spec: str, df_agl: pd.DataFrame) -> dict[str, Any]:
         m = bmb.Model(form, df_agl, family="beta", priors=priors, noncentered=False,
                       center_predictors=False, categorical=["animal_id", "session_id"])
         m.build()
-        return {"model": m, "family": "beta", "y": "R_rot_b5_beta", "circ": (), "slopes": ("agl100", "agl1000"), "ta": 0.95, "draws": 2500, "off": 11}
+        return {"model": m, "family": "beta", "y": "R_rot_b5_beta", "circ": (), "slopes": ("agl100", "agl1000"), "ta": 0.97, "draws": 2500, "off": 11}
 
     if spec == "S_lin_rs":
         form = bmb.Formula(
@@ -629,7 +659,48 @@ def build_agl_model(spec: str, df_agl: pd.DataFrame) -> dict[str, Any]:
                       noncentered=False, center_predictors=False, categorical=["animal_id", "session_id"])
         m.build()
         return {"model": m, "family": "vonmises", "y": "y_world", "circ": ("Intercept", "1|animal_id"),
-                "slopes": (), "ta": 0.95, "off": 126}
+                "slopes": (), "ta": 0.96, "draws": 2500, "off": 126}
+
+    if spec == "D_turn_rs":
+        form = bmb.Formula(
+            "y_turn ~ 1 + agl100 + agl1000 + vr_c + (1 | animal_id)",
+            "kappa ~ 1 + agl100 + agl1000 + trial_order_z + vr_c + (1 + agl100 + agl1000 | animal_id) + (1 | session_id)",
+        )
+        priors = {
+            "Intercept": CircularUniformPrior(), "agl100": vm_mu_shift, "agl1000": vm_mu_shift,
+            "vr_c": vm_mu_shift, "1|animal_id": vm_mu_re_B,
+            "kappa": {
+                "Intercept": vm_k_int, "agl100": vm_k_b, "agl1000": vm_k_b,
+                "trial_order_z": vm_k_b, "vr_c": vm_k_b,
+                "1|animal_id": vm_k_re, "agl100|animal_id": vm_k_slp, "agl1000|animal_id": vm_k_slp,
+                "1|session_id": vm_k_re,
+            },
+        }
+        m = bmb.Model(form, df_agl, family="vonmises", priors=priors,
+                      link={"mu": "identity", "kappa": BAMBI_LINKS["softplus"]},
+                      noncentered=False, center_predictors=False, categorical=["animal_id", "session_id"])
+        m.build()
+        return {"model": m, "family": "vonmises", "y": "y_turn", "circ": ("Intercept", "agl100", "agl1000", "vr_c", "1|animal_id"),
+                "slopes": ("agl100", "agl1000"), "ta": 0.92, "off": 231}
+
+    if spec == "D_turn_base":
+        form = bmb.Formula(
+            "y_turn ~ 1 + vr_c + (1 | animal_id)",
+            "kappa ~ 1 + trial_order_z + vr_c + (1 | animal_id) + (1 | session_id)",
+        )
+        priors = {
+            "Intercept": CircularUniformPrior(), "vr_c": vm_mu_shift, "1|animal_id": vm_mu_re_B,
+            "kappa": {
+                "Intercept": vm_k_int, "trial_order_z": vm_k_b, "vr_c": vm_k_b,
+                "1|animal_id": vm_k_re, "1|session_id": vm_k_re,
+            },
+        }
+        m = bmb.Model(form, df_agl, family="vonmises", priors=priors,
+                      link={"mu": "identity", "kappa": BAMBI_LINKS["softplus"]},
+                      noncentered=False, center_predictors=False, categorical=["animal_id", "session_id"])
+        m.build()
+        return {"model": m, "family": "vonmises", "y": "y_turn", "circ": ("Intercept", "vr_c", "1|animal_id"),
+                "slopes": (), "ta": 0.95, "off": 232}
 
     raise ValueError(f"Unknown AGL model spec: {spec}")
 
@@ -772,12 +843,24 @@ def run_pipeline(
     force_refit: bool = False,
     filter_complete: bool = True,
     apply_auto_qc: bool = True,
+    matched_triplets: bool = False,
+    use_late_r: bool = False,
     n_jobs: int = 15,
     sampler: str = "nutpie",
     loio_backend: str = "auto",
     loio_float32: bool = False,
+    input_csv: str | Path | None = None,
+    out_tag: str | None = None,
     selection_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    global INPUT_CSV, PLOT_DIR, TABLE_DIR
+    if input_csv is not None:
+        INPUT_CSV = Path(input_csv)
+    cache_prefix = f"py_vr_agl_{out_tag}" if out_tag else "py_vr_agl"
+    if out_tag:
+        PLOT_DIR = CACHE_DIR / "vr_plots" / f"agl_py_{out_tag}"
+        TABLE_DIR = PLOT_DIR / "tables"
+
     apply_unwrap_style()
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
     TABLE_DIR.mkdir(parents=True, exist_ok=True)
@@ -785,7 +868,7 @@ def run_pipeline(
     env_tbl = record_environment(TABLE_DIR, SEED)
     if not INPUT_CSV.exists():
         raise FileNotFoundError(
-            f"Missing {INPUT_CSV}. Run `Rscript R/vr_extract_trials.R` first."
+            f"Missing {INPUT_CSV}. Run `Rscript R/vr_extract_trials.R` or `python python/vr_import_codex.py` first."
         )
 
     raw_df = pd.read_csv(INPUT_CSV, low_memory=False)
@@ -793,6 +876,8 @@ def run_pipeline(
         raw_df,
         filter_complete_animals=filter_complete,
         apply_auto_qc=apply_auto_qc,
+        matched_triplets=matched_triplets,
+        use_late_r=use_late_r,
         selection_kwargs=selection_kwargs,
     )
     write_audit_tables_and_raw_plots(agl_all, agl_qc_all, df_agl)
@@ -818,7 +903,7 @@ def run_pipeline(
             nm,
             spec["model"],
             cache_dir=CACHE_DIR,
-            prefix="py_vr_agl",
+            prefix=cache_prefix,
             data_hash=d_hash,
             seed=SEED + spec["off"],
             draws=spec.get("draws", DRAWS),
@@ -834,11 +919,57 @@ def run_pipeline(
         diag_rows.append(dg["summary"])
         loos[nm] = compute_trial_loo(idata, spec["model"], spec["y"], nm)
 
+    # Optional within-trial holding models (D_turn_rs, D_turn_base) when both halves exist
+    turn_built, turn_idatas, turn_loos, turn_loio = {}, {}, {}, {}
+    df_turn = pd.DataFrame()
+    if "y_turn" in df_agl.columns:
+        t_mask = np.isfinite(df_agl["y_turn"])
+        if "both_ok" in df_agl.columns:
+            t_mask = t_mask & df_agl["both_ok"].astype(bool)
+        df_turn = df_agl.loc[t_mask].copy().reset_index(drop=True)
+        df_turn["animal_id"] = pd.Categorical(df_turn["animal_id"].astype(str))
+        df_turn["session_id"] = pd.Categorical(df_turn["session_id"].astype(str))
+    if len(df_turn) >= 30:
+        t_hash = dataframe_hash(df_turn, ["animal_id", "session_id", "agl_f", "y_turn", "trial_order_z", "vr_c"])
+        for nm in ["D_turn_rs", "D_turn_base"]:
+            tspec = build_agl_model(nm, df_turn)
+            turn_built[nm] = tspec
+            tidata = fit_or_load_bambi(
+                nm, tspec["model"], cache_dir=CACHE_DIR, prefix=cache_prefix, data_hash=t_hash,
+                seed=SEED + tspec["off"], draws=tspec.get("draws", DRAWS), tune=TUNE,
+                chains=CHAINS, cores=CORES, target_accept=tspec["ta"], sampler=sampler, force_refit=force_refit,
+            )
+            turn_idatas[nm] = tidata
+            dg = check_gates(tidata, nm, circ_var_names=tspec["circ"], family="vonmises")
+            diag_rows.append(dg["summary"])
+            if dg["summary"]["gate_pass"]:
+                turn_loos[nm] = compute_trial_loo(tidata, tspec["model"], tspec["y"], nm)
+                turn_loio[nm] = compute_loio_vonmises(
+                    tidata, tspec["model"], df_turn, tspec["y"], nm,
+                    group_col="animal_id", session_col="session_id",
+                    strat_col="agl_f", strat_levels=AGL_LEVELS,
+                    slope_cols=tspec["slopes"], n_nodes=5 if len(tspec["slopes"]) >= 2 else 7,
+                    method="adaptive",
+                    cache_path=CACHE_DIR / f"{cache_prefix}_loio_{nm}_{t_hash}.pkl",
+                    force=force_refit, n_jobs=n_jobs, backend=loio_backend, float32=loio_float32,
+                )
+
     diag_agl = pd.DataFrame(diag_rows)
     diag_agl.to_csv(TABLE_DIR / "02_agl_mcmc_diagnostics.csv", index=False)
     if not diag_agl["gate_pass"].all():
         failed = diag_agl.loc[~diag_agl["gate_pass"], "model"].tolist()
         raise RuntimeError(f"One or more AGL models failed convergence gates: {failed}")
+
+    # Residual circular autocorrelation diagnostics (lags 1, 2, 3)
+    ac_parts = [
+        compute_circular_residual_autocorrelation(idatas["B_cat_rs"], built["B_cat_rs"]["model"], df_agl, "y_ret", "B_cat_rs"),
+        compute_circular_residual_autocorrelation(idatas["A_simp_rs"], built["A_simp_rs"]["model"], df_agl, "y_world", "A_simp_rs"),
+    ]
+    if "D_turn_rs" in turn_idatas:
+        ac_parts.append(compute_circular_residual_autocorrelation(turn_idatas["D_turn_rs"], turn_built["D_turn_rs"]["model"], df_turn, "y_turn", "D_turn_rs"))
+    ac_agl = pd.concat(ac_parts, ignore_index=True)
+    ac_agl.to_csv(TABLE_DIR / "02b_agl_residual_autocorrelation.csv", index=False)
+    print("\nAGL residual circular autocorrelation (lags 1-3):\n", ac_agl[["model", "lag", "pairs", "mean", "lo90", "hi90", "null_hi90", "exceeds_null90"]].round(4).to_string(index=False))
 
     # Individual-level PSIS-LOIO (Adaptive unwrap PR #227/#234 for von Mises; Nested QMC+GH for Beta)
     print("\nComputing Individual PSIS-LOIO for AGL Beta & unwrap von Mises suites...")
@@ -855,7 +986,7 @@ def run_pipeline(
             strat_col="agl_f",
             strat_levels=AGL_LEVELS,
             mu_slope_cols=built[nm]["slopes"],
-            cache_path=CACHE_DIR / f"py_vr_agl_loio_{nm}_{d_hash}.pkl",
+            cache_path=CACHE_DIR / f"{cache_prefix}_loio_{nm}_{d_hash}.pkl",
             force=force_refit,
             n_jobs=n_jobs,
         )
@@ -876,27 +1007,27 @@ def run_pipeline(
             slope_cols=slopes,
             n_nodes=5 if len(slopes) >= 2 else 7,
             method="adaptive",
-            cache_path=CACHE_DIR / f"py_vr_agl_loio_{nm}_{d_hash}.pkl",
+            cache_path=CACHE_DIR / f"{cache_prefix}_loio_{nm}_{d_hash}.pkl",
             force=force_refit,
             n_jobs=n_jobs,
             backend=loio_backend,
             float32=loio_float32,
         )
 
-    loo_all = pd.concat(
-        [
-            compare_trial_loo({k: loos[k] for k in beta_names}, family="Beta"),
-            compare_trial_loo({k: loos[k] for k in vm_names}, family="unwrap_von_mises"),
-        ],
-        ignore_index=True,
-    )
-    loio_all = pd.concat(
-        [
-            compare_loio_dict(loio_beta, family="Beta"),
-            compare_loio_dict(loio_vm, family="unwrap_von_mises"),
-        ],
-        ignore_index=True,
-    )
+    loo_parts = [
+        compare_trial_loo({k: loos[k] for k in beta_names}, family="Beta"),
+        compare_trial_loo({k: loos[k] for k in vm_names}, family="unwrap_von_mises"),
+    ]
+    loio_parts = [
+        compare_loio_dict(loio_beta, family="Beta"),
+        compare_loio_dict(loio_vm, family="unwrap_von_mises"),
+    ]
+    if turn_loos:
+        loo_parts.append(compare_trial_loo(turn_loos, family="unwrap_within_turn"))
+    if turn_loio:
+        loio_parts.append(compare_loio_dict(turn_loio, family="unwrap_within_turn"))
+    loo_all = pd.concat(loo_parts, ignore_index=True)
+    loio_all = pd.concat(loio_parts, ignore_index=True)
     loo_all.to_csv(TABLE_DIR / "03_agl_loo_comparison.csv", index=False)
     loio_all.to_csv(TABLE_DIR / "03b_agl_loio_comparison.csv", index=False)
     print("\nAGL Trial PSIS-LOO:\n", loo_all.to_string(index=False))
@@ -1159,19 +1290,21 @@ def run_pipeline(
     fig.tight_layout()
     save_fig(fig, PLOT_DIR, "09_agl_posterior_straightness_and_contrasts")
 
-    # Model B & A circular summaries & Fig 10
+    # Model B, A & D_turn circular summaries & Fig 10
     res_B_rs = summarise_vm(idatas["B_cat_rs"], built["B_cat_rs"]["model"], df_agl, "B_cat_rs (Retention RS)")
     res_B_ri = summarise_vm(idatas["B_cat_ri"], built["B_cat_ri"]["model"], df_agl, "B_cat_ri (Retention RI)")
     res_A_rs = summarise_vm(idatas["A_simp_rs"], built["A_simp_rs"]["model"], df_agl, "A_simp_rs (World-Frame RS)")
-    pd.concat([res_B_rs["pred"], res_B_ri["pred"], res_A_rs["pred"]], ignore_index=True).to_csv(
-        TABLE_DIR / "06_agl_vm_predictions.csv", index=False
-    )
-    pd.concat([res_B_rs["cont"], res_B_ri["cont"], res_A_rs["cont"]], ignore_index=True).to_csv(
-        TABLE_DIR / "07_agl_vm_contrasts.csv", index=False
-    )
-    pd.concat([res_B_rs["anim"], res_A_rs["anim"]], ignore_index=True).to_csv(
-        TABLE_DIR / "08_agl_animal_directions.csv", index=False
-    )
+    vm_preds = [res_B_rs["pred"], res_B_ri["pred"], res_A_rs["pred"]]
+    vm_conts = [res_B_rs["cont"], res_B_ri["cont"], res_A_rs["cont"]]
+    vm_anims = [res_B_rs["anim"], res_A_rs["anim"]]
+    if "D_turn_rs" in turn_idatas:
+        res_D_rs = summarise_vm(turn_idatas["D_turn_rs"], turn_built["D_turn_rs"]["model"], df_turn, "D_turn_rs (Within-Trial RS)")
+        vm_preds.append(res_D_rs["pred"])
+        vm_conts.append(res_D_rs["cont"])
+        vm_anims.append(res_D_rs["anim"])
+    pd.concat(vm_preds, ignore_index=True).to_csv(TABLE_DIR / "06_agl_vm_predictions.csv", index=False)
+    pd.concat(vm_conts, ignore_index=True).to_csv(TABLE_DIR / "07_agl_vm_contrasts.csv", index=False)
+    pd.concat(vm_anims, ignore_index=True).to_csv(TABLE_DIR / "08_agl_animal_directions.csv", index=False)
 
     anim_ord = df_agl["animal_id"].value_counts().index.astype(str).tolist()
     aB = res_B_rs["anim"].set_index("animal_id").loc[anim_ord].reset_index()
@@ -1256,6 +1389,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Python unwrap VR AGL straightness & circular orientation pipeline.")
     parser.add_argument("--force-refit", action="store_true", help="Ignore cached NetCDF fits.")
     parser.add_argument("--all-animals", action="store_true", help="Do not restrict to complete-design (all 3 AGL) moths.")
+    parser.add_argument("--matched-triplets", action="store_true", help="Restrict to exact matched 10/100/1000m triplets (in_agl_triplet == True).")
+    parser.add_argument("--use-late-r", action="store_true", help="Use second-half late_R as the Beta straightness outcome.")
     add_selection_cli_args(parser)
     args = parser.parse_args()
     sel_kw = dict(
@@ -1272,10 +1407,14 @@ def main() -> None:
         force_refit=args.force_refit,
         filter_complete=not args.all_animals,
         apply_auto_qc=not args.no_auto_qc,
+        matched_triplets=args.matched_triplets,
+        use_late_r=args.use_late_r,
         n_jobs=args.cores,
         sampler=args.sampler,
         loio_backend=args.loio_backend,
         loio_float32=args.loio_float32,
+        input_csv=args.input_csv,
+        out_tag=args.out_tag,
         selection_kwargs=sel_kw,
     )
 
