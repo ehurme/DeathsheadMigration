@@ -1659,8 +1659,8 @@ def run_order_and_seed_audit(
                 sub = cD[(cD["landscape"] == L_val) & (cD["milkyway"] == M_val)].sort_values("stars")
                 ax.errorbar(
                     x_s + dx + (0.22 if L_val == 1 else -0.22),
-                    sub["mrl_mean"],
-                    yerr=[sub["mrl_mean"] - sub["mrl_lo90"], sub["mrl_hi90"] - sub["mrl_mean"]],
+                    sub["R_mean"],
+                    yerr=[sub["R_mean"] - sub["R_lo90"], sub["R_hi90"] - sub["R_mean"]],
                     fmt=f"o{ls}", color=col, capsize=3, lw=1.4, ms=5,
                     label=f"{l_lbl}, {m_lbl}",
                 )

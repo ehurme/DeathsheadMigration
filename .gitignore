@@ -44,7 +44,7 @@ maptiler_satellite.png
 *.csv
 *.png
 *.rds
-*.pdf
+#*.pdf
 *.nc
 .venv/
 __pycache__/
